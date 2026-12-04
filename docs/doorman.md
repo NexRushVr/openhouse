@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-Doorman is openhouse's own wireless system. Instead of one Valve/HTC Watchman dongle per device, a Doorman dongle carries **up to 8 devices**, and it's a cheap off-the-shelf nRF52840 board. It has two parts:
+Doorman is openhouse's own wireless system. Instead of one Valve/HTC Watchman dongle per device, a Doorman dongle carries **up to 10 devices**, and it's a cheap off-the-shelf nRF52840 board. It has two parts:
 - **The dongle firmware**, flashed onto one of the supported nRF52840 dongles
 - **The radio firmware**, flashed onto the radio chip inside your trackers and controllers
 
@@ -100,7 +100,7 @@ After a wireless flash, the device turns off. It installs the new firmware the n
 
 ## Pairing
 
-A Doorman dongle has 8 slots, one device each. You can pair in three ways:
+A Doorman dongle has 10 slots, one device each (8 on dongle firmware before 0x002A, and devices with older radio firmware only use the first 8). You can pair in three ways:
 - **SteamVR's pairing menu** (Devices > Pair Controller) works while the openhouse driver is running
 - **The dongle manager**: click **Pair a device**, or **Pair to this slot** on a slot to replace the device in it
 - **`lighthouse_console`'s `pair` command** works too
@@ -140,7 +140,7 @@ When a release has newer Doorman firmware, **Update Dongles** on the installer's
 <img src="../images/installer-dongle-update.png" alt="Updating a dongle and its devices" width="640">
 
 1. Pick the dongle if you have more than one.
-2. The page shows all 8 slots. **Turn on every device paired to that dongle**, so their radios are updated too. Green means up to date, yellow means it needs an update.
+2. The page shows all of its slots. **Turn on every device paired to that dongle**, so their radios are updated too. Green means up to date, yellow means it needs an update.
 3. Click **Update**. If every device is on, it starts by itself.
 
 The devices are updated first and the dongle last, since an updated dongle needs updated devices. Each updated device is turned off. A device that fails is retried a few times. If it still fails, plug it in with a cable and flash it from **Install or Update Firmware** (Wired).
