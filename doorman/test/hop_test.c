@@ -16,6 +16,7 @@
  *   7. Follower rank: keep hearing lower siblings, split a contested turn, and recover after a sibling leaves.
  *   8. An in-step group recovers when all its previously absent repeaters return.
  *   9. Boot import from both legacy pairing pages keeps the slot data and repeater settings.
+ *  10. Shared-range hopping: three lanes, both experimental pools, clock wrap, missed beacons and restarts.
  *   hop_test            exit status 0 when every check passed */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1047,7 +1048,7 @@ static void repeater_air(void)
     }
     const uint32_t addr = air_sibling_tx + TX_ADDR_US;
     if (air_sibling_rx && air_sibling_rx <= air_sibling_tx && now == addr + 4u * (3u + air_sibling[0])) {
-      memcpy(pkt_rx, air_sibling, sizeof air_sibling);
+      memcpy(pkt_rx, air_sibling, (size_t)air_sibling[0] + 1u);
       stub_timer3.CC[CC_ADDR] = addr;
       stub_radio.CRCSTATUS = stub_radio.EVENTS_END = 1;
       air_sibling_tx = 0;
@@ -1429,6 +1430,235 @@ static void test_repeater_restart(void)
          healthy * 8u, sy_r8 * 8u);
 }
 
+static int offset_cmd(uint8_t lane, uint16_t pool, uint32_t leader)
+{
+  uint8_t in[64] = {0x45, 1, 1, lane, (uint8_t)pool, (uint8_t)(pool >> 8)}, d[61] = {0}, status = 0;
+  memcpy(in + 6, &leader, 4);
+  CHECK(link_cmd(in, d, &status), "offset command handled");
+  return status;
+}
+
+static void offset_test_beacon(uint32_t anchor, uint8_t phase, uint16_t pool)
+{
+  uint8_t beacon[OFFSET_JOIN_LEN] = { DML_JOIN, 1 };
+  beacon[17] = phase;
+  beacon[15] = (uint8_t)pool; beacon[16] = (uint8_t)(pool >> 8);
+  beacon[28] = DML_SYNC_F_LEAD; beacon[29] = 100; beacon[30] = 3; beacon[31] = 108;
+  sy_heard(beacon, sizeof beacon, anchor + TX_ADDR_US - 700u);
+}
+
+static void test_offset_hopping(uint16_t pool)
+{
+  const uint32_t period = 3100u + 864u;
+  const unsigned cycles = 4096;
+  const uint32_t leader = 1;
+  uint8_t air[3][4096] = {{0}};
+  const unsigned starts[] = {0, 133, 723, 3011};
+  reset_all(2000);
+  memset(&offset_hop, 0, sizeof offset_hop);
+  net_base = leader; link_on = 1;
+  CHECK(offset_cmd(0, pool, leader) == 2 && !offset_hop.pool, "running main refuses offset configuration");
+  link_on = 0; link_parked = 1;
+  CHECK(offset_cmd(0, 0xFFFF, leader) == 2 && !offset_hop.pool, "unsupported pool refused");
+  CHECK(!offset_cmd(0, pool, leader) && offset_hop.pool == pool, "leader configured");
+  CHECK(!offset_leader_ready(0), "leader starts quiet");
+  ms_ticks += OFFSET_QUIET_MS - 1;
+  CHECK(!offset_leader_ready(0), "leader remains quiet through old lease");
+  ms_ticks++;
+  CHECK(offset_leader_ready(0) && sy_cnt == SYNC_EVERY - 1, "restart initializes first beacon turn");
+  CHECK(OFFSET_QUIET_MS * 1000u > SYNC_RECOVER_MAX_US, "restart hold outlasts every old lease");
+
+  /* Exercise all phases, including per-link byte wraps, with leader restarts that choose new epochs.
+     Each follower consumes real sy_heard/offset_follow/hop_cycle_start state transitions, starting
+     from different old local cycles. Force a missed beacon, clock wrap, and a local processing stall. */
+  for (uint8_t lane = 0; lane < 3; lane++) {
+    net_base = leader + lane;
+    CHECK(!offset_cmd(lane, pool, leader), "lane %u configured", lane);
+    cycle = (uint8_t)(77u + lane * 24u);
+    uint8_t previous_tag = 0;
+    for (unsigned s = 0; s < sizeof starts / sizeof starts[0]; s++) {
+      const unsigned first = starts[s], end = s + 1 < sizeof starts / sizeof starts[0] ? starts[s + 1] : cycles;
+      const uint8_t initial = (uint8_t)(240u + s * 59u);
+      const uint32_t base = 0xFFFFC000u + first * period + s * OFFSET_QUIET_MS * 1000u;
+      if (!lane) cycle = (uint8_t)(initial - 1u);
+      else offset_hop.lease = 0;
+      for (unsigned i = first; i < end; i++) {
+        const unsigned elapsed = i - first;
+        const uint8_t expected = (uint8_t)(initial + elapsed);
+        const uint32_t now = base + elapsed * period - OFFSET_LATE_US;
+        if (lane) {
+          if ((elapsed % SYNC_EVERY) == 1 && elapsed != 17)
+            offset_test_beacon(base + elapsed * period, (uint8_t)(expected - 1u), pool);
+          t_c = base + elapsed * period;
+          const int stalled = elapsed == 11;
+          if (!offset_follow(now + (stalled ? 4u * OFFSET_LATE_US : 0), period)) {
+            CHECK(!elapsed || (elapsed >= 17 && elapsed < 25), "unexpected mute on lane %u, cycle %u", lane, elapsed);
+            continue;
+          }
+          if (stalled) {
+            CHECK(t_c == base + (elapsed + 1u) * period, "local restart skips to a future shared cycle");
+            continue;
+          }
+        }
+        hop_cycle_start();
+        const uint8_t tag = offset_cycle(expected, lane);
+        CHECK(cycle == tag && mask == pool && next_mask == pool, "cycle, lane and pool agree (%u, %u)", i, lane);
+        air[lane][i] = cur_ch;
+        if (elapsed && air[lane][i - 1])
+          CHECK(air[lane][i] == dml_channel((uint8_t)(previous_tag + 1u), pool), "receiver sees the announced next hop");
+        previous_tag = tag;
+      }
+    }
+  }
+  for (unsigned i = 0; i < cycles; i++) {
+    for (unsigned a = 0; a < 3; a++) {
+      if (!air[a][i]) continue;
+      for (unsigned b = a + 1; b < 3; b++) {
+        CHECK(!air[b][i] || air[a][i] != air[b][i], "co-channel: cycle %u lanes %u/%u", i, a, b);
+        /* Exhaust all adjacent phases independently of restart guards. */
+        const uint8_t phase = (uint8_t)i;
+        const uint8_t mine = dml_channel(offset_cycle(phase, a), pool);
+        CHECK(mine != dml_channel(offset_cycle((uint8_t)(phase - 1u), b), pool) &&
+              mine != dml_channel(offset_cycle((uint8_t)(phase + 1u), b), pool),
+              "overlap across adjacent cycle boundaries: phase %u lanes %u/%u", phase, a, b);
+      }
+    }
+  }
+
+  CHECK(!offset_cmd(2, pool, leader), "follower configuration refreshed");
+  offset_test_beacon(20000, 34, (uint16_t)(pool ^ 0x0800));
+  CHECK(!offset_hop.lease, "a JOIN for another pool cannot arm the follower");
+  offset_test_beacon(20000, 34, pool);
+  CHECK(offset_hop.lease && sy_anchor == 20000 && sy_period() == period, "correct JOIN installs timing and hop epoch");
+  t_c = 20000 + 8u * period;
+  sy_anchor_new = 0;
+  CHECK(!offset_follow(t_c, period) && !offset_hop.lease && sy_mode == SY_ALONE, "expired lease mutes data");
+  CHECK(!offset_cmd(0, 0, 0) && !offset_hop.pool && next_mask == home, "disabled experiment restores home");
+  link_on = 1; link_parked = 0;
+  printf("  offset hopping: three mains over %u cycles for pool %04x, with restarts and lost beacons\n", cycles, pool);
+}
+
+/* Run the actual main loop against two successive leader JOINs on the stock rendezvous channel. */
+static void test_offset_link(void)
+{
+  repeater_main(1, 1, 3);
+  net_base = 2;
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(1, OFFSET_FULL, 1), "configure a follower without changing its repeater");
+  link_on = 1; link_parked = 0;
+  const uint32_t first = stub_timer3.CC[0] + 1500, period = 3964;
+  memset(air_sibling, 0, sizeof air_sibling);
+  air_sibling[0] = OFFSET_JOIN_LEN;
+  uint8_t *p = air_sibling + 1;
+  p[0] = DML_JOIN; p[1] = 1; p[17] = 247;
+  p[15] = (uint8_t)OFFSET_FULL; p[16] = (uint8_t)(OFFSET_FULL >> 8);
+  p[28] = DML_SYNC_F_LEAD; p[29] = 100; p[30] = 3; p[31] = 108;
+  air_sibling_tx = first - 700u;
+  link_poll();
+  CHECK(offset_hop.lease && t_c == first && sl[0].polls == 1 && sy_cnt == 1 && cycle == 254,
+        "startup scan catches the JOIN and polls immediately on the announced grid");
+  const uint32_t second = first + SYNC_EVERY * period;
+  air_sibling_tx = second - 700u;
+  p[17] = 255;
+  for (unsigned i = 1; i <= SYNC_EVERY; i++) {
+    ms_ticks = (first + i * period) / 1000u;
+    link_poll();
+    CHECK(t_c == first + i * period && cycle == (uint8_t)(254u + i) && sl[0].polls == i + 1u,
+          "regular beacons preserve the first POLL after the boundary (step %u)", i);
+  }
+  for (unsigned i = SYNC_EVERY + 1; i <= 2u * SYNC_EVERY; i++) {
+    ms_ticks = (first + i * period) / 1000u;
+    link_poll();
+  }
+  CHECK(!offset_hop.lease && sl[0].polls == 2u * SYNC_EVERY,
+        "without a third beacon the main stops polling at the lease boundary");
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, 0, 0), "return to the ordinary scheduler");
+  link_on = 1; link_parked = 0;
+}
+
+static void test_offset_join_isolation(void)
+{
+  repeater_main(0, 0, 3);
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, OFFSET_FULL, net_base), "configure a shared leader");
+  link_on = 1; link_parked = 0;
+  sy_mode = SY_LEAD; sy_next_slot8 = 100; sy_next_n = 3; sy_next_r8 = 108;
+  hop_cycle_start();
+  join_beacon();
+  CHECK(pkt_tx[0] >= DML_JOIN_LEN_X && stub_radio.FREQUENCY == DML_JOIN_CHANNEL,
+        "shared JOIN carries the repeater prefix at the stock rendezvous");
+  CHECK(pkt_tx[0] == 33 && pkt_tx[0] < DML_JOIN_LEN_S, "a stock main ignores the 33-byte JOIN for sync");
+  CHECK(pkt_tx[18] == cycle && (pkt_tx[16] | pkt_tx[17] << 8) == OFFSET_FULL,
+        "JOIN retains the endpoint phase and mask fields");
+  uint8_t shared[OFFSET_JOIN_LEN];
+  memcpy(shared, pkt_tx + 1, sizeof shared);
+  const uint8_t phase = cycle;
+
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, 0, 0), "disable shared JOINs");
+  link_on = 1; link_parked = 0;
+  net_base = 2;
+  const uint32_t heard = sy_hits0();
+  sy_heard(shared, sizeof shared, t_c);
+  CHECK(sy_mode == SY_ALONE && sy_hits0() == heard && !sy_peer[0].base,
+        "a home main leaves its peer table and clock alone on a shared JOIN");
+
+  uint8_t pairing_join[OFFSET_JOIN_LEN];
+  memcpy(pairing_join, shared, sizeof pairing_join);
+  list_reset();
+  dev_id(1, pairing_join + 6);
+  pairing_join[5] |= DML_JF_PAIR;
+  pairing_join[14] = DML_SPARE;
+  plist.e[0].used = 1;
+  memcpy(plist.e[0].id, pairing_join + 6, 8);
+  memcpy(assign_id, pairing_join + 6, 8);
+  pend_ent = 0; pend_slot = 0; assign_left = 1;
+  sy_heard(pairing_join, sizeof pairing_join, t_c);
+  CHECK(!ent_else_ms[0] && pend_ent == 0 && assign_left, "a spare acknowledgement claims no slot");
+  pairing_join[14] = 0;
+  sy_heard(pairing_join, sizeof pairing_join, t_c);
+  CHECK(ent_else_ms[0] == ms_ticks && pend_ent < 0 && pend_slot == 0xFF && !assign_left &&
+        sy_mode == SY_ALONE && !sy_peer[0].base,
+        "a shared JOIN's slot assignment cancels a duplicate pending assignment without clock sync");
+
+  hop_cycle_start();
+  join_beacon();
+  CHECK(pkt_tx[0] == DML_JOIN_LEN_S, "ordinary JOIN retains its 36-byte payload");
+
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(1, OFFSET_FULL, 1), "configure a follower for the leader's JOIN");
+  sy_heard(shared, sizeof shared, t_c);
+  CHECK(offset_hop.lease && sy_period() == 3964u && offset_hop.next_cycle == (uint8_t)(phase + 1u),
+        "a shared follower decodes the actual emitted leader JOIN");
+  CHECK(!offset_cmd(0, 0, 0), "return to the ordinary scheduler");
+  link_on = 1; link_parked = 0;
+}
+
+static void test_offset_slot_limit(void)
+{
+  repeater_main(0, 0, 3);
+  net_base = 2;
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(1, OFFSET_FULL, 1), "configure a follower with three active slots");
+  link_on = 1; link_parked = 0;
+  const uint32_t first = stub_timer3.CC[0] + 1500;
+  memset(air_sibling, 0, sizeof air_sibling);
+  air_sibling[0] = OFFSET_JOIN_LEN;
+  uint8_t *p = air_sibling + 1;
+  p[0] = DML_JOIN; p[1] = 1; p[17] = 247;
+  p[15] = (uint8_t)OFFSET_FULL; p[16] = (uint8_t)(OFFSET_FULL >> 8);
+  p[28] = DML_SYNC_F_LEAD; p[29] = 100; p[30] = 1;
+  air_sibling_tx = first - 700u;
+  link_poll();
+  CHECK(t_c == first && period_us == 1500 && sl[0].polls == 1 && sy_need_n == 3,
+        "follower consumes the one-slot schedule and requests three slots");
+  CHECK(!sl[1].polls && !sl[2].polls, "extra POLLs stay off the one-slot grid");
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, 0, 0), "return to the ordinary scheduler");
+  link_on = 1; link_parked = 0;
+}
+
 int main(void)
 {
   test_master_equal(0, 20000);
@@ -1465,6 +1695,11 @@ int main(void)
   test_repeater_late_command();
   test_repeater_cold_command();
   test_repeater_restart();
+  test_offset_hopping(OFFSET_FULL);
+  test_offset_hopping(OFFSET_TRIM);
+  test_offset_link();
+  test_offset_join_isolation();
+  test_offset_slot_limit();
   radio_step = NULL; run_radio_clock = 0;
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;

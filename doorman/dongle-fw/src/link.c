@@ -324,7 +324,13 @@ static uint8_t guest_slot = 0xFF, guest_answered, guest_off_sent;
 static uint32_t guest_ms;
 #define GUEST_MAX_MS 8000u
 static int guest_on(void) { return guest_slot < DML_SLOTS; }
-static uint8_t link_on = 1;
+static uint8_t link_on = 1, link_parked;
+#define OFFSET_LATE_US 120u
+static struct {
+  uint16_t pool;
+  uint8_t lane, next_cycle, lease, restart;
+  uint32_t leader, quiet_until;
+} offset_hop;
 static uint32_t net_base;
 static uint8_t cycle;
 static uint16_t mask = 0xFFFF, next_mask = 0xFFFF;
@@ -852,6 +858,16 @@ static int hx_txrx(uint8_t ch, uint32_t base, uint8_t prefix, uint32_t target, i
   NRF_RADIO->TXADDRESS = 0; NRF_RADIO->RXADDRESSES = 1;
   hx_setup(hx_buf);
   __disable_irq();
+  if (offset_hop.pool && timed) {
+    const uint32_t now = us_time();
+    if (!link_on || (int32_t)(now - target) > (int32_t)OFFSET_LATE_US) {
+      NRF_PPI->TASKS_CHG[HX_GROUP].DIS = 1;
+      NRF_RADIO->SHORTS = 0;
+      ex_t_tx = now + HX_RAMP_US;
+      __enable_irq();
+      return -1;
+    }
+  }
   const uint32_t tstart = hx_launch(target, timed);
   __enable_irq();
   uint32_t t_rx = 0;
@@ -1058,6 +1074,7 @@ enum { SY_ALONE, SY_LEAD, SY_FOLLOW };
 static GRP_M struct { uint32_t base, ms; uint8_t slot8, n, flags, r8; } sy_peer[SYNC_PEERS];
 static GRP_M uint8_t sy_mode, sy_cnt, sy_rank, sy_slot8, sy_n, sy_anchor_new, sy_d, sy_my_beacon;
 static GRP_M uint32_t sy_root, sy_root_ms, sy_disc_ms, sy_anchor, sy_tail, sy_hits, sy_lost, sy_lost_ms;
+static GRP_M uint32_t sy_behind;
 static GRP_M int32_t sy_err;                   /* the last error found against the leader, us */
 static GRP_M uint16_t sy_need_slot;            /* the slot length this dongle needs alone */
 static GRP_M uint8_t sy_need_n;
@@ -1067,6 +1084,73 @@ static GRP_M uint8_t sy_next_slot8, sy_next_n;
 static GRP_M uint8_t sy_r8, sy_next_r8, sy_need_r8;
 static GRP_M uint8_t sy_off;                   /* cmd 0x44 [1][1]: never in step (RAM only, for tests) */   /* leader: the shared cycle its next beacon announces */
 static uint32_t sy_period(void) { return (uint32_t)(sy_n ? sy_n : 1) * sy_slot8 * 8u + sy_r8 * 8u + 700u; }
+
+/* Closed three-main experiment (RAM only, cmd 0x45, off by default). Both trial pools keep 2480 MHz free
+   for JOIN. Bytes 0..27 keep the endpoint layout, including the pool at [15..16] and hop phase at [17].
+   The shared trailer is shorter than a stock sync JOIN, so stock mains skip it for sync:
+   [28] role, [29] slot / 8 us, [30] slots, [31] repeater reserve / 8 us, [32] previous beacon lag in us.
+   The leader advertises the next grid, and a follower advertises its demand. */
+#define OFFSET_JOIN_LEN (DML_JOIN_LEN_X + 5)
+#define OFFSET_FULL     0x7FFFu
+#define OFFSET_TRIM     0x77FFu               /* leave out 2459 MHz as well as 2479 MHz */
+#define OFFSET_QUIET_MS ((SYNC_EVERY + 2u) * PERIOD_MAX_US / 1000u + 1u)
+enum { OFFSET_RUNNING, OFFSET_RESTART, OFFSET_QUIET };
+
+static uint8_t offset_cycle(uint8_t leader_cycle, uint8_t lane)
+{
+  return (uint8_t)(leader_cycle + lane * 6u);
+}
+
+/* A new beacon defines the next eight starts, including the turn for hearing its replacement.
+   When late, skip to a start still ahead on this grid, with its cycle number; never transmit on
+   the old cadence past the lease. The signed differences also work across TIMER3 wrap. */
+static int offset_follow(uint32_t now, uint32_t period)
+{
+  if (!offset_hop.lease) return 0;
+  if (sy_anchor_new || (int32_t)(now - t_c) > (int32_t)OFFSET_LATE_US) {
+    if (sy_anchor_new) {
+      const int32_t p = (int32_t)period;
+      int32_t error = (int32_t)(t_c - sy_anchor) % p;
+      if (error < -p / 2) error += p;
+      if (error >= p / 2) error -= p;
+      sy_err = error;
+      sy_hits++;
+    } else sy_behind++;
+    const int32_t late = (int32_t)(now + OFFSET_LATE_US - sy_anchor);
+    const uint32_t step = late > 0 ? ((uint32_t)late + period - 1u) / period : 0;
+    t_c = sy_anchor + step * period;
+    sy_anchor_new = 0;
+  }
+  const uint32_t elapsed = t_c - sy_anchor;
+  if (elapsed >= SYNC_EVERY * period) {
+    offset_hop.lease = 0;
+    sy_mode = SY_ALONE;
+    sy_lost++; sy_lost_ms = ms_ticks;
+    return 0;
+  }
+  const unsigned step = elapsed / period;
+  sy_cnt = (uint8_t)((step + 1u) % SYNC_EVERY);
+  cycle = (uint8_t)(offset_cycle((uint8_t)(offset_hop.next_cycle + step), offset_hop.lane) - 1u);
+  return 1;
+}
+
+/* The old leases must expire before a leader starts a new time grid. No JOIN goes out during the hold. */
+static int offset_leader_ready(uint32_t now)
+{
+  if (offset_hop.restart == OFFSET_RESTART) {
+    offset_hop.quiet_until = ms_ticks + OFFSET_QUIET_MS;
+    offset_hop.restart = OFFSET_QUIET;
+  }
+  if (offset_hop.restart == OFFSET_RUNNING) return 1;
+  if ((int32_t)(ms_ticks - offset_hop.quiet_until) < 0) return 0;
+  offset_hop.restart = OFFSET_RUNNING;
+  sy_slot8 = 0;
+  sy_cnt = SYNC_EVERY - 1;
+  sy_d = 0;
+  t_c = now + 2u * OFFSET_LATE_US;
+  cycle_len = 0;
+  return 1;
+}
 
 /* Probe on an occasional own beacon turn, even when no other follower is known.
    The first turn is staggered by base. Then the gaps encode two base bits each,
@@ -1101,25 +1185,45 @@ static uint32_t sy_hits0(void) { return sy_root_heard; }
 static void sy_heard(const uint8_t *p, int n, uint32_t ta)
 {
   uint32_t nb; memcpy(&nb, p + 1, 4);
-  if (nb != net_base && n >= 15 && p[14] < DML_SLOTS) other_assign(p + 6);
-  if (nb == net_base || n < DML_JOIN_LEN_S) return;       /* (an older dongle: not in step) */
-  if (sy_sibling_rx && (!(p[30] & DML_SYNC_F_FOLLOW) || nb <= sy_root || nb >= net_base)) return;
+  if (nb == net_base) return;
+  /* The assignment prefix also applies to JOINs that do not participate in this clock. */
+  if (n >= 15 && p[14] < DML_SLOTS) other_assign(p + 6);
+  uint8_t flags, need_slot8, need_n, need_r8, next_slot8, next_n, next_r8, lag;
+  if (offset_hop.pool) {
+    if (n != OFFSET_JOIN_LEN || (uint16_t)(p[15] | p[16] << 8) != offset_hop.pool) return;
+    flags = p[28];
+    if (flags != DML_SYNC_F_LEAD && flags != DML_SYNC_F_FOLLOW) return;
+    need_slot8 = next_slot8 = p[29]; need_n = next_n = p[30]; need_r8 = next_r8 = p[31]; lag = p[32];
+    if (!next_slot8 || next_n > DML_SLOTS) return;
+    if (flags == DML_SYNC_F_LEAD && (nb != offset_hop.leader || !next_n ||
+        8u * (next_slot8 * next_n + next_r8) + 700u > PERIOD_MAX_US)) return;
+  } else {
+    if (n < DML_JOIN_LEN_S) return;
+    flags = p[30];
+    need_slot8 = p[28]; need_n = p[29]; need_r8 = p[34];
+    next_slot8 = p[31]; next_n = p[32]; next_r8 = p[35]; lag = p[33];
+  }
+  if (sy_sibling_rx && (!(flags & DML_SYNC_F_FOLLOW) || nb <= sy_root || nb >= net_base)) return;
   int k = -1, old = 0;
   for (int i = 0; i < SYNC_PEERS; i++) if (sy_peer[i].base == nb) k = i;
   if (k < 0) for (int i = 0; i < SYNC_PEERS; i++)
     if (!sy_peer[i].base || ms_ticks - sy_peer[i].ms > SYNC_PEER_MS) { k = i; break; }
   if (k < 0) for (int i = 1; i < SYNC_PEERS; i++) if ((int32_t)(sy_peer[i].ms - sy_peer[old].ms) < 0) old = i;
   if (k < 0) k = old;
-  sy_peer[k].base = nb; sy_peer[k].ms = ms_ticks; sy_peer[k].slot8 = p[28]; sy_peer[k].n = p[29]; sy_peer[k].flags = p[30];
-  sy_peer[k].r8 = p[34];
-  /* the leader's beacon: its next cycle starts 700 us after the beacon's start (its address - TX_ADDR_US - its
-     own lag, p[33]) */
-  if ((p[30] & DML_SYNC_F_LEAD) && nb < net_base && (sy_mode != SY_FOLLOW || nb == sy_root || nb < sy_root) && p[31] && p[32]) {
+  sy_peer[k].base = nb; sy_peer[k].ms = ms_ticks; sy_peer[k].slot8 = need_slot8; sy_peer[k].n = need_n; sy_peer[k].flags = flags;
+  sy_peer[k].r8 = need_r8;
+  /* the leader's beacon: its next cycle starts 700 us after the beacon's start (its address - TX_ADDR_US - its lag) */
+  if ((flags & DML_SYNC_F_LEAD) && nb < net_base && (sy_mode != SY_FOLLOW || nb == sy_root || nb < sy_root) && next_slot8 && next_n) {
     if (nb != sy_root) sy_hits = 0;
     sy_root_heard++;
     sy_root = nb; sy_root_ms = ms_ticks;
-    sy_slot8 = p[31]; sy_n = p[32]; sy_r8 = p[35];
-    sy_anchor = ta - TX_ADDR_US - p[33] + 700u;
+    sy_slot8 = next_slot8; sy_n = next_n; sy_r8 = next_r8;
+    sy_anchor = ta - TX_ADDR_US - lag + 700u;
+    if (offset_hop.pool) {
+      /* This leader's phase is unshifted. Its advertised timing takes effect at sy_anchor. */
+      offset_hop.next_cycle = (uint8_t)(p[17] + 1u);
+      offset_hop.lease = 1;
+    }
     sy_anchor_new = 1;
     sy_mode = SY_FOLLOW;
   }
@@ -1154,22 +1258,28 @@ static void sy_listen(uint32_t until, int service, int stop_on_root)
 }
 /* The end of a cycle in step: the join window, the same for all of them (period_us: this cycle's length). */
 static uint8_t sy_in;                          /* this cycle runs in step */
-static GRP_M uint32_t sy_win, sy_win_ok, sy_behind;   /* windows listened in, the leader heard in them; restarts */
+static GRP_M uint32_t sy_win, sy_win_ok;              /* windows listened in, the leader heard in them */
 static void join_beacon(void);
 static void sy_window(int beacon, int listen)
 {
   sy_tail = t_c + period_us - 700u;                         /* (SAT_JOIN_US) */
-  if (beacon) { wait_until(sy_tail); sy_my_beacon = 1; last_join_ms = ms_ticks; join_beacon(); }
+  if (beacon) {
+    wait_until(sy_tail);
+    if (offset_hop.pool && (!link_on || (int32_t)(us_now() - sy_tail) > (int32_t)OFFSET_LATE_US)) return;
+    sy_my_beacon = 1; last_join_ms = ms_ticks; join_beacon();
+  }
   else if (listen) {
     const uint32_t h = sy_hits0();
     sy_sibling_rx = listen == SY_RX_SIBLING;
-    wait_until(sy_tail - 200u); sy_listen(sy_tail + 600u, 0, 0);
+    const int got_root = offset_hop.pool && sy_mode == SY_FOLLOW && listen == SY_RX_SYNC;
+    wait_until(sy_tail - 200u); sy_listen(sy_tail + 600u, 0, got_root);
     sy_sibling_rx = 0;
     if (listen == SY_RX_SYNC) { sy_win++; if (sy_hits0() != h) sy_win_ok++; }
   }
 }
 static int sy_discover_due(int n)
 {
+  if (offset_hop.pool) return !sy_off && offset_hop.lane && !offset_hop.lease;
   if (!n || sy_off) return 0;
   if (sy_mode == SY_FOLLOW) {
     /* A missed JOIN can leave us using a stale period, so the next scheduled listens
@@ -1183,6 +1293,7 @@ static int sy_discover_due(int n)
 
 static uint32_t sy_discover_us(void)
 {
+  if (offset_hop.pool) return SYNC_RECOVER_MAX_US;
   if (sy_mode != SY_FOLLOW) return SYNC_LISTEN_US;
   /* A missed JOIN can announce the full probe reserve at once. */
   const uint32_t stale = sy_period();
@@ -1206,8 +1317,12 @@ static void sy_decide(int n, int sat)
   }
   (void)sat;
   if (!link_on || sy_off) { sy_mode = SY_ALONE; return; }      /* repeaters move its cycle: on its own */
-  if (sy_mode == SY_FOLLOW && (ms_ticks - sy_root_ms > SYNC_LOST_MS || sy_root != lowest)) { sy_mode = SY_ALONE; sy_lost++; sy_lost_ms = ms_ticks; }
-  if (sy_mode != SY_FOLLOW) sy_mode = live && lowest == net_base ? SY_LEAD : SY_ALONE;
+  if (offset_hop.pool) {
+    sy_mode = !offset_hop.lane ? SY_LEAD : offset_hop.lease ? SY_FOLLOW : SY_ALONE;
+  } else {
+    if (sy_mode == SY_FOLLOW && (ms_ticks - sy_root_ms > SYNC_LOST_MS || sy_root != lowest)) { sy_mode = SY_ALONE; sy_lost++; sy_lost_ms = ms_ticks; }
+    if (sy_mode != SY_FOLLOW) sy_mode = live && lowest == net_base ? SY_LEAD : SY_ALONE;
+  }
   if (sy_mode == SY_LEAD) {                                 /* the shared cycle: the most any of them needs */
     /* The count-0 cycle just ended with its beacon. Take the tuple its followers heard before
        working out what the next beacon will announce. */
@@ -1228,8 +1343,8 @@ static void sy_decide(int n, int sat)
   } else if (sy_mode == SY_FOLLOW) {                        /* its place for a beacon: after the ones below it */
     int r = 1;
     for (int i = 0; i < SYNC_PEERS; i++) if (sy_peer[i].base && sy_peer[i].base > sy_root && sy_peer[i].base < net_base) r++;
-    if (r > (int)(SYNC_EVERY / 2 - 1)) { sy_mode = SY_ALONE; return; }   /* more than 4 in step: this one on its own */
-    sy_rank = (uint8_t)r;
+    if (!offset_hop.pool && r > (int)(SYNC_EVERY / 2 - 1)) { sy_mode = SY_ALONE; return; }   /* more than 4 in step: this one on its own */
+    sy_rank = offset_hop.pool ? offset_hop.lane : (uint8_t)r;
   }
   (void)n;
 }
@@ -1267,11 +1382,22 @@ static void join_beacon(void)
     sat_annc ^= 1;
     if ((sat_auto >> sat_annc) & 1) { p[23] = (uint8_t)(0x80 | sat_annc); memcpy(p + 24, &sat_rbase[sat_annc], 4); break; }
   }
-  p[28] = (uint8_t)(sy_need_slot / 8u + 1u > 255 ? 255 : sy_need_slot / 8u + 1u); p[29] = sy_need_n;
-  p[30] = (uint8_t)(sy_mode == SY_FOLLOW ? DML_SYNC_F_FOLLOW : sy_mode == SY_LEAD ? DML_SYNC_F_LEAD : 0);
-  p[31] = sy_mode == SY_LEAD ? sy_next_slot8 : 0; p[32] = sy_mode == SY_LEAD ? sy_next_n : 0; p[33] = sy_d;
-  p[34] = sy_need_r8; p[35] = sy_mode == SY_LEAD ? sy_next_r8 : 0;
-  pkt_tx[0] = DML_JOIN_LEN_S;
+  const uint8_t need_slot8 = (uint8_t)(sy_need_slot / 8u + 1u > 255 ? 255 : sy_need_slot / 8u + 1u);
+  const int leader = sy_mode == SY_LEAD;
+  if (offset_hop.pool) {
+    p[28] = leader ? DML_SYNC_F_LEAD : DML_SYNC_F_FOLLOW;
+    p[29] = leader ? sy_next_slot8 : need_slot8;
+    p[30] = leader ? sy_next_n : sy_need_n;
+    p[31] = leader ? sy_next_r8 : sy_need_r8;
+    p[32] = sy_d;
+    pkt_tx[0] = OFFSET_JOIN_LEN;
+  } else {
+    p[28] = need_slot8; p[29] = sy_need_n;
+    p[30] = (uint8_t)(sy_mode == SY_FOLLOW ? DML_SYNC_F_FOLLOW : leader ? DML_SYNC_F_LEAD : 0);
+    p[31] = leader ? sy_next_slot8 : 0; p[32] = leader ? sy_next_n : 0; p[33] = sy_d;
+    p[34] = sy_need_r8; p[35] = leader ? sy_next_r8 : 0;
+    pkt_tx[0] = DML_JOIN_LEN_S;
+  }
   int n = txrx(DML_JOIN_CHANNEL, DML_JOIN_BASE, DML_JOIN_PREFIX, 400);
   if (sy_my_beacon) {                                       /* how late its own start was: the next beacon says it */
     const int32_t d = (int32_t)(txrx_ta - TX_ADDR_US - sy_tail);
@@ -1466,6 +1592,14 @@ static void channels_eval(void)
 {
   if (ms_ticks - ch_eval_ms < 2000) return;
   ch_eval_ms = ms_ticks;
+  if (offset_hop.pool) {
+    /* Keep diagnostics for the experiment. One main's losses cannot change the common pool. */
+    for (int k = 0; k < DML_NHOP; k++) {
+      chs[k].loss_pct = chs[k].polls ? (uint8_t)(100u * chs[k].lost / chs[k].polls) : 0;
+      chs[k].polls = chs[k].lost = 0;
+    }
+    return;
+  }
   uint16_t m = mask & home;
   if (!m) m = home;
   const int in_home = home != 0xFFFF;
@@ -1537,9 +1671,11 @@ static void channels_eval(void)
 static void hop_cycle_start(void)
 {
   cycle++;
+  if (offset_hop.pool) next_mask = offset_hop.pool;
   mask = next_mask;
   cur_ch = dml_channel(cycle, mask);
   channels_eval();                                          /* sets next_mask (announced in this cycle) */
+  if (offset_hop.pool) return;
   if (home_set && home == 0xFFFF) {    /* back to all 16: the channels that aren't timed out, at least floor */
     home_set = 0;
     uint16_t m = home;
@@ -1721,8 +1857,8 @@ static uint16_t need_one(uint8_t sid, uint16_t want, uint16_t listen, uint32_t t
   if (cmd && cap < DML_SREP_HDR + DML_SLOTS + 3 + DML_CMD_MAX) { cmd = 0; len -= 2 + rc_len; }   /* next cycle */
   if (cap < SAT_MIN_SREP) { want = 0; len = DML_NEED_HDR + (cmd ? 2 + rc_len : 0); if (!cmd) cap = 0; }
   /* A probe that ran out of room must still keep JOIN clear. */
-  if (sy_in && !want && !cmd && sat_absent(sid) &&
-      (int32_t)(t_lim - target) < (int32_t)(HX_RAMP_US + 4u * (9u + DML_NEED_HDR))) return 0;
+  if (sy_in && (offset_hop.pool || (!want && !cmd && sat_absent(sid))) &&
+      (int32_t)(t_lim - target) < (int32_t)(HX_RAMP_US + 4u * (9u + (uint32_t)len))) return 0;
   uint8_t *p = hx_buf + 1;
   uint32_t to_next = t_next - (target + TX_ADDR_US);
   const uint8_t late = (int32_t)to_next <= 0 || to_next > 0xFFFFu;   /* this cycle overran: no next start to announce */
@@ -2344,7 +2480,8 @@ void link_poll(void)
   load_tick();
   guest_tick();
   if (pairs_dirty) { pairs_dirty = 0; pairs_save(); }
-  if (!link_on) { radio_off(); sv_started = 0; return; }
+  if (!link_on) { radio_off(); sv_started = 0; link_parked = 1; return; }
+  link_parked = 0;
   /* role changed (0x3F): restart in it */
   if (pairs.r.role || (pairs.r.flags & ROLE_F_NO_AUTO)) auto_rep = 0;
   if (auto_rep) {
@@ -2372,6 +2509,8 @@ void link_poll(void)
     role_run = want_role; sv_started = 0;
   }
   if (role_run) { sat_poll(); return; }                     /* a repeater never sends a JOIN or POLL */
+  if (offset_hop.pool && (sy_off || tmode_req != 3 ||
+      (!offset_hop.lane && !offset_leader_ready(us_now())))) return;
   tmode = tmode_req; adaptive = tmode & 1;                  /* a mode change (0x2D) applies here */
   const int hw = tmode == 3;
   /* TDMA plan, rebuilt each cycle from the connected slots: the k-th polled at t_c + k*slot_us, then the
@@ -2389,14 +2528,16 @@ void link_poll(void)
      (72 B gave 12.9 kB/s, too little headroom for resends; queues overflowed). 7-8 devices: 176 B, 9.9 ms
      and ~17.7 kB/s each at 8, over the ~13 kB/s a device sends at its worst (LH1, two bases) */
   plan_n = n;
-  if (auto_may_listen(n)) {
+  if (!offset_hop.pool && auto_may_listen(n)) {
     auto_listen_ms = ms_ticks;
     if (hear_busy_main(AUTO_LISTEN_US)) { auto_rep = 1; auto_busy_ms = ms_ticks; return; }   /* a repeater from the next call */
   }
   /* Find other mains, or reacquire the leader when the scheduled listens have gone quiet. */
   if (sy_discover_due(n)) {
     sy_disc_ms = ms_ticks;
-    sy_listen(us_now() + sy_discover_us(), 1, sy_mode == SY_FOLLOW);
+    const int offset_scan = offset_hop.pool != 0;
+    sy_listen(us_now() + sy_discover_us(), 1, offset_scan || sy_mode == SY_FOLLOW);
+    if (offset_scan && !link_on) return;
   }
   if (ms_ticks - sizing_ms >= 2000) { sizing_ms = ms_ticks; sizing_eval(&sizing); }
   max_resp = (uint8_t)sizing_resp(&sizing, n);   /* sizing.h: the size for this many devices, or large answers while saturated */
@@ -2428,6 +2569,13 @@ void link_poll(void)
   }
   sy_decide(n, sat);
   const int sync = sy_mode != SY_ALONE && sy_slot8;
+  if (offset_hop.pool && !sync) return;                     /* no shared data outside the configured group */
+  if (offset_hop.pool && n > sy_n) {
+    /* Keep advertising local demand, but send only in the slots the leader has granted. */
+    for (int planned = n; planned > sy_n; planned--)
+      plan &= ~(1u << (31 - __builtin_clz(plan)));
+    plan_n = sy_n;
+  }
   if (sync) {
     const uint32_t own = slot_us;
     slot_us = sy_slot8 * 8u;
@@ -2461,14 +2609,23 @@ void link_poll(void)
   t_c += cycle_len;                                         /* the previous cycle's own length */
   cycle_len = period_us;
   late_tick(period_us, sat);                                /* off while relaying: early POLLs doubled the loss */
-  if ((int32_t)(us_now() - t_c) > (int32_t)period_us || (int32_t)(t_c - us_now()) > (int32_t)period_us)
+  if (offset_hop.pool) {
+    const uint32_t now = us_now();
+    if (sy_mode == SY_FOLLOW) {
+      if (!offset_follow(now, period_us)) return;
+    } else if ((int32_t)(now - t_c) > (int32_t)OFFSET_LATE_US) {
+      sy_behind++;
+      offset_hop.restart = OFFSET_RESTART;
+      return;
+    }
+  } else if ((int32_t)(us_now() - t_c) > (int32_t)period_us || (int32_t)(t_c - us_now()) > (int32_t)period_us)
   {                                                         /* fell behind / first run: restart the plan */
     t_c = us_now();
     /* In step: back on the leader's grid at once (it's fixed; the last beacon still places it), not a random
        start that missed its beacons until it counted as lost and was found again seconds later. */
     if (sync) { sy_behind++; if (sy_mode == SY_FOLLOW) sy_anchor_new = 1; }
   }
-  if (sync && sy_mode == SY_FOLLOW && sy_anchor_new) {
+  if (!offset_hop.pool && sync && sy_mode == SY_FOLLOW && sy_anchor_new) {
     /* The leader's cycle starts at sy_anchor + j x P: this cycle is made longer (or, by a little, shorter) so
        the next one starts with one of them. Never longer than a POLL can say: the rest the cycle after. */
     const int32_t P = (int32_t)period_us;
@@ -2499,10 +2656,11 @@ void link_poll(void)
     if (!hw) wait_until(target);
     k++;
     if (slot_skipping(&sl[i])) continue;                    /* its place, left empty */
+    if (offset_hop.pool && (!link_on || (int32_t)(us_now() - target) > (int32_t)OFFSET_LATE_US)) break;
     uint32_t t0 = hw ? target : us_now();
     uint8_t ch = cur_ch;
     const slot_t *g = &sl[i];
-    if (ghost && g->g_have && g->g_miss % 3 != 0 && t0 - g->g_t[0] < 1000000u) {
+    if (!offset_hop.pool && ghost && g->g_have && g->g_miss % 3 != 0 && t0 - g->g_t[0] < 1000000u) {
       const int e = g->g_miss % 3 == 2 && g->g_per[1] ? 1 : 0;   /* misses 1, 4, ..: last record; 2, 5, ..: the one before */
       uint32_t j = (t0 - g->g_t[e] + g->g_per[e] / 2u) / g->g_per[e];   /* the device's own rule */
       if (j < 1) j = 1;                                    /* it went to the next cycle's channel on that POLL */
@@ -2521,6 +2679,7 @@ void link_poll(void)
     ex_budget = (b + 1) * 50u;
     memset(ex_hist, 0, sizeof ex_hist); ex_hn = 0; ex_cycles = 0;
   }
+  if (offset_hop.pool && !link_on) return;
   if (sat) {                                                /* repeaters: NEEDs, then the join beacon (no re-polls) */
     const uint32_t tn = t_c + (uint32_t)(sync ? sy_n : k) * slot_us;   /* in step: after every one's slots */
     /* The last POLL got no answer, but a late one may still be on the air: start the NEEDs only after the
@@ -2545,7 +2704,7 @@ void link_poll(void)
      window, while a whole slot still fits): its data waited a full cycle otherwise, and a weak link
      losing a few in a row piled those up. Off by default: with six devices only 106 of 1357 re-polls
      were answered (whatever lost the POLL was still there on the same channel). On: cmd 0x2F 1. */
-  if (repoll && !join && sy_rx != SY_RX_SIBLING)            /* leave the join window for a sibling */
+  if (!offset_hop.pool && repoll && !join && sy_rx != SY_RX_SIBLING)            /* leave the join window for a sibling */
     for (uint8_t i = 0; i < DML_SLOTS && missed; i++) {
       if (!((missed >> i) & 1)) continue;
       missed &= ~(1u << i);
@@ -2630,12 +2789,21 @@ int link_stream_pop(uint8_t *rep, int itf)
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put16_(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 
-int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43, 0x44, 0x46..0x49; d = 61 bytes */
+int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43..0x46, 0x48..0x49; d = 61 bytes */
 {
   uint8_t i = in[2] < DML_SLOTS ? in[2] : 0;
   slot_t *s = &sl[i];
   switch (in[0]) {
-  case 0x20: if (in[2] != 0xFF) link_on = in[2]; d[0] = link_on; return 1;   /* radio_off happens in link_poll */
+  case 0x20:
+    if (in[2] != 0xFF) {
+      if (in[2]) link_parked = 0;
+      if (offset_hop.pool && !in[2]) {
+        offset_hop.lease = 0;
+        offset_hop.restart = OFFSET_RESTART;
+      }
+      link_on = in[2];                                        /* radio_off happens in link_poll */
+    }
+    d[0] = link_on; return 1;
   case 0x21: {                                              /* down: [slot][len][frame] */
     uint8_t n = in[3];
     if (pairs.r.role) { *st = 2; return 1; }                  /* a repeater has no devices */
@@ -2773,6 +2941,33 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     for (int i = 0; i < SYNC_PEERS; i++) live += sy_peer[i].base && ms_ticks - sy_peer[i].ms <= SYNC_PEER_MS;
     d[20] = (uint8_t)live;
     put32(d + 21, sy_win); put32(d + 25, sy_win_ok); put32(d + 29, sy_behind); d[33] = sy_r8;
+    return 1;
+  }
+  /* Shared hopping experiment: [0: read / 1: write][lane 0..2][pool lo/hi][leader base LE32].
+     Write while link is off; pool zero restores the driver-managed home. Assign lanes once per closed group. */
+  case 0x45: {
+    if (in[2] == 1) {
+      const uint8_t lane = in[3];
+      const uint16_t pool = (uint16_t)(in[4] | in[5] << 8);
+      uint32_t leader; memcpy(&leader, in + 6, 4);
+      if (link_on || !link_parked || (pool && (pairs.r.role || auto_rep || lane > 2 ||
+          (pool != OFFSET_FULL && pool != OFFSET_TRIM) || !leader ||
+          (lane ? leader >= net_base : leader != net_base)))) { *st = 2; return 1; }
+      if (offset_hop.pool || pool) {
+        offset_hop.pool = pool;
+        offset_hop.lane = pool ? lane : 0;
+        offset_hop.leader = pool ? leader : 0;
+        offset_hop.lease = 0; offset_hop.restart = OFFSET_RESTART;
+        memset(sy_peer, 0, sizeof sy_peer);
+        sy_mode = SY_ALONE; sy_slot8 = 0; sy_anchor_new = 0; sy_disc_ms = ms_ticks;
+        next_mask = pool ? pool : home;
+        home_set = 1;
+        ch_eval_ms = ms_ticks;
+        for (int k = 0; k < DML_NHOP; k++) chs[k].polls = chs[k].lost = chs[k].loss_pct = 0;
+      }
+    } else if (in[2]) { *st = 2; return 1; }
+    d[0] = offset_hop.lane; put16_(d + 1, offset_hop.pool); put32(d + 3, offset_hop.leader);
+    d[7] = offset_hop.lease; d[8] = offset_hop.restart;
     return 1;
   }
   /* repeater mode: [0 disable / 1 enable / 0xFF read] -> [enabled]. Disabled: never a repeater, on its own or
