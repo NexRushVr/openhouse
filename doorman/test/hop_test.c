@@ -1659,6 +1659,80 @@ static void test_offset_slot_limit(void)
   link_on = 1; link_parked = 0;
 }
 
+/* Model CPU work overrunning slot zero on an already announced three-slot grid. */
+static uint32_t offset_running_leader(void)
+{
+  repeater_main(1, 1, 3);
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, OFFSET_FULL, net_base), "configure a leader with a pinned repeater");
+  link_on = 1; link_parked = 0;
+  air_reply_addr = air_reply_end = 0;
+  offset_hop.restart = OFFSET_RUNNING;
+  sy_mode = SY_LEAD; sy_cnt = SYNC_EVERY - 1;
+  sy_slot8 = 78; sy_n = 3; sy_r8 = 108;
+  ru_on = 1; sats[0].last_ms = ms_ticks;
+  cycle_len = period_us = sy_period();
+  cycle = 42;
+  return t_c + cycle_len;
+}
+
+static void test_offset_leader_late_slot(void)
+{
+  const uint32_t first = offset_running_leader();
+  const uint32_t period = cycle_len, before = sy_behind;
+  stub_timer3.CC[0] = first + 180;
+  ms_ticks = stub_timer3.CC[0] / 1000u;
+  pkt_tx[0] = 0;
+  link_poll();
+  printf("  lead at +180 us: restarts +%u, POLLs %u/%u/%u, JOIN length %u\n",
+         sy_behind - before, sl[0].polls, sl[1].polls, sl[2].polls, pkt_tx[0]);
+  CHECK(sy_behind == before && offset_hop.restart == OFFSET_RUNNING &&
+        t_c == first && cycle == 43 && sy_cnt == 0, "one late slot must not restart the grid");
+  CHECK(!sl[0].polls && sl[1].resp_ok == 1 && sl[2].resp_ok == 1,
+        "skip the expired first POLL and still exchange in the two live slots (responses %u/%u, timeouts %u/%u)",
+        sl[1].resp_ok, sl[2].resp_ok, sl[1].timeouts, sl[2].timeouts);
+  CHECK(pkt_tx[0] == OFFSET_JOIN_LEN && pkt_tx[18] == cycle &&
+        (pkt_tx[16] | pkt_tx[17] << 8) == OFFSET_FULL, "send this grid's scheduled leader JOIN");
+  const uint32_t advertised = 8u * (pkt_tx[30] * pkt_tx[31] + pkt_tx[32]) + 700u;
+  link_poll();
+  CHECK(t_c == first + period && cycle == 44 && sy_cnt == 1 && sy_period() == advertised &&
+        sl[0].resp_ok == 1, "next cycle restores slot zero on the advertised grid");
+
+  const uint32_t polls = sl[0].polls + sl[1].polls + sl[2].polls;
+  stub_timer3.CC[0] = t_c + cycle_len + slot_us + 20;
+  ms_ticks = stub_timer3.CC[0] / 1000u;
+  link_poll();
+  CHECK(sy_behind == before + 1 && offset_hop.restart == OFFSET_RESTART &&
+        sl[0].polls + sl[1].polls + sl[2].polls == polls, "larger overrun still stops the leader");
+  link_poll();
+  ms_ticks += OFFSET_QUIET_MS - 1;
+  link_poll();
+  CHECK(offset_hop.restart == OFFSET_QUIET && cycle == 44, "the restart still drains old leases");
+
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, 0, 0), "return to the ordinary scheduler");
+  link_on = 1; link_parked = 0;
+}
+
+static void test_offset_leader_missed_join(void)
+{
+  offset_running_leader();
+  sy_cnt = 0;
+  sy_next_slot8 = 178; sy_next_n = 3; sy_next_r8 = 183;
+  const uint32_t previous = sy_period();
+  stub_timer3.CC[0] = t_c + period_us - 700u + 180u;
+  pkt_tx[0] = 0;
+  sy_window(1, SY_RX_NONE);
+  CHECK(!pkt_tx[0], "a late JOIN cannot go out");
+  link_poll();
+  CHECK(sy_period() == previous && sy_cnt == 1 && cycle == 43,
+        "a skipped JOIN cannot activate a timing tuple the followers never heard");
+
+  link_on = 0; link_parked = 1;
+  CHECK(!offset_cmd(0, 0, 0), "return to the ordinary scheduler");
+  link_on = 1; link_parked = 0;
+}
+
 int main(void)
 {
   test_master_equal(0, 20000);
@@ -1700,6 +1774,8 @@ int main(void)
   test_offset_link();
   test_offset_join_isolation();
   test_offset_slot_limit();
+  test_offset_leader_late_slot();
+  test_offset_leader_missed_join();
   radio_step = NULL; run_radio_clock = 0;
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;

@@ -328,7 +328,7 @@ static uint8_t link_on = 1, link_parked;
 #define OFFSET_LATE_US 120u
 static struct {
   uint16_t pool;
-  uint8_t lane, next_cycle, lease, restart;
+  uint8_t lane, next_cycle, lease, restart, announced;
   uint32_t leader, quiet_until;
 } offset_hop;
 static uint32_t net_base;
@@ -1307,7 +1307,9 @@ static uint32_t sy_discover_us(void)
 /* Once a cycle, before it's planned: who leads, who follows. */
 static void sy_decide(int n, int sat)
 {
-  const int announced = sy_mode == SY_LEAD && sy_cnt == 0 && sy_slot8;
+  const int announced = sy_mode == SY_LEAD && sy_cnt == 0 && sy_slot8 &&
+                        (!offset_hop.pool || offset_hop.announced);
+  offset_hop.announced = 0;
   uint32_t lowest = net_base;
   int live = 0;
   for (int i = 0; i < SYNC_PEERS; i++) {
@@ -1338,7 +1340,9 @@ static void sy_decide(int n, int sat)
     if (cnt * sl8 * 8u + r8 * 8u + 700u > PERIOD_MAX_US) sl8 = (PERIOD_MAX_US - 700u - r8 * 8u) / (cnt * 8u);
     sy_next_r8 = (uint8_t)r8;
     sy_next_slot8 = (uint8_t)(sl8 > 255 ? 255 : sl8); sy_next_n = (uint8_t)cnt;
-    if (!announced && (!sy_slot8 || sy_cnt == 0)) { sy_slot8 = sy_next_slot8; sy_n = sy_next_n; sy_r8 = sy_next_r8; }   /* starting to lead */
+    if (!sy_slot8 || (!offset_hop.pool && !announced && sy_cnt == 0)) {
+      sy_slot8 = sy_next_slot8; sy_n = sy_next_n; sy_r8 = sy_next_r8;   /* starting to lead */
+    }
     sy_rank = 0;
   } else if (sy_mode == SY_FOLLOW) {                        /* its place for a beacon: after the ones below it */
     int r = 1;
@@ -1400,6 +1404,7 @@ static void join_beacon(void)
   }
   int n = txrx(DML_JOIN_CHANNEL, DML_JOIN_BASE, DML_JOIN_PREFIX, 400);
   if (sy_my_beacon) {                                       /* how late its own start was: the next beacon says it */
+    if (offset_hop.pool && leader) offset_hop.announced = n != -2;  /* TX completed, even with no reply */
     const int32_t d = (int32_t)(txrx_ta - TX_ADDR_US - sy_tail);
     sy_d = (uint8_t)(d < 0 ? 0 : d > 255 ? 255 : d);
     sy_my_beacon = 0;
@@ -2613,7 +2618,9 @@ void link_poll(void)
     const uint32_t now = us_now();
     if (sy_mode == SY_FOLLOW) {
       if (!offset_follow(now, period_us)) return;
-    } else if ((int32_t)(now - t_c) > (int32_t)OFFSET_LATE_US) {
+    } else if ((int32_t)(now - t_c) >= (int32_t)slot_us) {
+      /* A miss within slot zero can keep this grid and hop phase. The per-slot guard still skips
+         late launches, so the leader can send the later slots and JOIN without moving them. */
       sy_behind++;
       offset_hop.restart = OFFSET_RESTART;
       return;
@@ -2656,7 +2663,10 @@ void link_poll(void)
     if (!hw) wait_until(target);
     k++;
     if (slot_skipping(&sl[i])) continue;                    /* its place, left empty */
-    if (offset_hop.pool && (!link_on || (int32_t)(us_now() - target) > (int32_t)OFFSET_LATE_US)) break;
+    if (offset_hop.pool) {
+      if (!link_on) break;
+      if ((int32_t)(us_now() - target) > (int32_t)OFFSET_LATE_US) continue;
+    }
     uint32_t t0 = hw ? target : us_now();
     uint8_t ch = cur_ch;
     const slot_t *g = &sl[i];
@@ -2957,7 +2967,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43.
         offset_hop.pool = pool;
         offset_hop.lane = pool ? lane : 0;
         offset_hop.leader = pool ? leader : 0;
-        offset_hop.lease = 0; offset_hop.restart = OFFSET_RESTART;
+        offset_hop.lease = 0; offset_hop.restart = OFFSET_RESTART; offset_hop.announced = 0;
         memset(sy_peer, 0, sizeof sy_peer);
         sy_mode = SY_ALONE; sy_slot8 = 0; sy_anchor_new = 0; sy_disc_ms = ms_ticks;
         next_mask = pool ? pool : home;
