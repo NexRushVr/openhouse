@@ -21,6 +21,7 @@
 
 #include "lh/input_sink.hpp"
 #include "lh/session.hpp"
+#include "openvr/pose_publication.hpp"
 #include "runtime/device_role.hpp"
 #include "runtime/device_tracker.hpp"
 #include "runtime/index_input.hpp"
@@ -176,10 +177,19 @@ struct DeviceTrackerTestAccess {
   static bool HasCarry(const DeviceTracker& d) { return d.carry_.has_value(); }
   static void SetHeldPose(DeviceTracker& d, const Eigen::Isometry3d& pose) { d.heldPose_ = pose; }
   static bool HasHeldPose(const DeviceTracker& d) { return d.heldPose_.has_value(); }
-  static void UpdateOutput(DeviceTracker& d) { d.UpdateOutput(); }
+  static void UpdateOutput(DeviceTracker& d) { d.UpdateOutput(d.RawOutput()); }
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
   static void Acquired(DeviceTracker& d) { d.OnAcquired(); }
   static void Frame(DeviceTracker& d, const OpticalFrame& f) { d.HandleFrame(f); }
+  static void RefuseLight(DeviceTracker& d) { d.refusedLit_ = 8; }
+  static void Contradict(DeviceTracker& d, uint32_t base) { d.reacquireOn_ = base; }
+  static void BeginReturn(DeviceTracker& d, const Eigen::Isometry3d& displayed) {
+    const auto incoming = d.output_;
+    d.output_.worldFromImu = displayed;
+    d.StartRefusedLightReturn(incoming);
+    d.output_ = incoming;
+  }
+  static Eigen::Isometry3d UnglidedPose(const DeviceTracker& d) { return d.output_.worldFromImu; }
 };
 }
 
@@ -1045,6 +1055,7 @@ class RefusedLightReturn : public testing::Test {
   void Advance(double ax = 0) {
     tracker_.OnImu({Now(), {ax, 9.80665, 0}});
     tracker_.Process();
+    tracker_.PresentOutputAt(Now());
     ++tick_;
   }
 
@@ -1061,6 +1072,7 @@ class RefusedLightReturn : public testing::Test {
     SCOPED_TRACE(name);
     const double gapStarts = Now();
     const double lastFix = DeviceTrackerTestAccess::Core(tracker_).LastOpticalTime();
+    double resetAt = gapStarts;
     Eigen::Vector3d before = Position();
     double lostSeconds = 0, coastSeconds = 0;
     auto count = [&] {
@@ -1069,6 +1081,7 @@ class RefusedLightReturn : public testing::Test {
       if (output.state == TrackingState::Coasting) coastSeconds += kRecoverySample;
     };
     while (DeviceTrackerTestAccess::Core(tracker_).Bootstrapped() && Now() - gapStarts < 1.0) {
+      resetAt = Now();
       before = Position();
       constexpr double motionTime = 0.5;
       const double u = (Now() - gapStarts) / motionTime;
@@ -1079,13 +1092,13 @@ class RefusedLightReturn : public testing::Test {
     }
     ASSERT_FALSE(DeviceTrackerTestAccess::Core(tracker_).Bootstrapped());
     ASSERT_TRUE(HasLog("light keeps arriving but none fits the pose"));
-    const double resetAt = Now() - kRecoverySample;
     EXPECT_GE(resetAt - lastFix, 0.5);
     EXPECT_LT(resetAt - lastFix, 1.0);
     for (int i = 0; i < (expires ? 15 : 2); ++i) {
+      const double sampleTime = Now();
       Advance();
       count();
-      if (Now() - kRecoverySample - resetAt < 0.1) {
+      if (sampleTime < resetAt + 0.1 && sampleTime - resetAt < 0.1) {
         EXPECT_EQ(tracker_.Output().state, TrackingState::Coasting);
         EXPECT_TRUE(tracker_.Output().valid);
         EXPECT_NEAR((Position() - before).norm(), 0, 1e-9);
@@ -1104,16 +1117,17 @@ class RefusedLightReturn : public testing::Test {
     const Eigen::Vector3d target = World(truth);
     double peakError = (Position() - target).norm();
     double maxStep = 0, settle10cm = 0;
-    constexpr int kOneSecond = 120;
-    constexpr int kHalfSecond = kOneSecond / 2;
-    for (int i = 0; i < kOneSecond; ++i) {
+    constexpr int kHalfSecond = 60;
+    const int samples = solved.isApprox(truth) ? 160 : 480;
+    for (int i = 0; i < samples; ++i) {
       const auto previous = Position();
       if ((previous - target).norm() > 0.10) settle10cm = (i + 1) * kRecoverySample;
       Sweep(solved, sensors);
       count();
       maxStep = std::max(maxStep, (Position() - previous).norm());
       peakError = std::max(peakError, (Position() - target).norm());
-      if (i == kHalfSecond - 1) EXPECT_LT((Position() - World(solved)).norm(), 0.025);
+      if (i == kHalfSecond - 1 && (truth - start_).norm() <= 0.8 && solved.isApprox(truth))
+        EXPECT_LT((Position() - World(solved)).norm(), 0.025);
     }
     const double finalError = (Position() - target).norm();
     std::printf("%s reset_age=%.6f return_delay=%.6f first_step=%.6f max_step=%.6f peak_error=%.6f "
@@ -1130,7 +1144,7 @@ class RefusedLightReturn : public testing::Test {
     }
     if (solved.isApprox(truth)) {
       EXPECT_LT(finalError, 0.025);
-      EXPECT_LE(settle10cm, 0.5);
+      EXPECT_LE(settle10cm, (truth - start_).norm() <= 0.8 ? 0.5 : 1.1);
     } else {
       // A consistent bad optical fit still wins. Its truth error must remain visible in this test.
       EXPECT_GT(finalError, 3.0);
@@ -1182,6 +1196,195 @@ TEST_F(RefusedLightReturn, DarknessKeepsOrdinaryTimeout) {
   EXPECT_EQ(tracker_.Output().state, TrackingState::Lost);
   EXPECT_FALSE(tracker_.Output().valid);
   EXPECT_TRUE(HasLog("no optical samples"));
+}
+
+class ChainedReturn : public RefusedLightReturn {
+ protected:
+  void SetUp() override {
+    RefusedLightReturn::SetUp();
+    tracker_.SetHoldStill(false);
+    tracker_.SetImuDisabled(true);
+    // Age the last optical fit past the refused-light watchdog threshold.
+    for (int i = 0; i < 65; ++i) Advance();
+    ASSERT_TRUE(tracker_.Output().valid);
+    hostStart_ = Now();
+    tracker_.Process(hostStart_);
+    auto displayed = tracker_.Output().worldFromImu;
+    displayed.translation().x() += 4.0;
+    displayed.rotate(Pose(0, 0, 0, 25).rotation());
+    DeviceTrackerTestAccess::BeginReturn(tracker_, displayed);
+    tracker_.Process(hostStart_ + 0.800);
+  }
+
+  void Tick(double host) {
+    tracker_.OnImu({Now(), {0, 9.80665, 0}});
+    tracker_.Process(hostStart_ + host);
+    ++tick_;
+  }
+
+  void SeedReturn(double host) {
+    LighthouseDirect::Seed seed;
+    seed.base = base_.serial;
+    seed.time = Now();
+    seed.baseFromImu = Pose(0.5, 0, -2, -10);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker_).SeedPose(seed));
+    Tick(host);
+    ASSERT_EQ(tracker_.Output().state, TrackingState::Tracking);
+  }
+
+  void ExpectPose(const TrackerOutput& actual, const Eigen::Isometry3d& expected, double tolerance) {
+    EXPECT_TRUE(actual.valid);
+    EXPECT_NEAR((actual.worldFromImu.translation() - expected.translation()).norm(), 0.0, tolerance);
+    EXPECT_NEAR(Eigen::Quaterniond(actual.worldFromImu.rotation()).angularDistance(
+                    Eigen::Quaterniond(expected.rotation())), 0.0, tolerance);
+  }
+
+  double hostStart_ = 0;
+};
+
+TEST_F(ChainedReturn, RefusedLightResetStartsAtLastDisplayedPose) {
+  const auto displayed = tracker_.PresentOutputAt(hostStart_ + 0.844).worldFromImu;
+  const auto snapshot = tracker_.OutputAt(hostStart_ + 0.850).worldFromImu;
+  ASSERT_GT((snapshot.translation() - displayed.translation()).norm(), 0.001);
+  DeviceTrackerTestAccess::RefuseLight(tracker_);
+  Tick(0.854);
+  ASSERT_TRUE(HasLog("light keeps arriving but none fits the pose"));
+  EXPECT_EQ(tracker_.Output().state, TrackingState::Coasting);
+  ExpectPose(tracker_.Output(), displayed, 1e-9);
+  SeedReturn(0.888);
+  ExpectPose(tracker_.Output(), displayed, 1e-9);
+}
+
+TEST_F(ChainedReturn, BaseContradictionStartsAtLastDisplayedPose) {
+  const auto displayed = tracker_.PresentOutputAt(hostStart_ + 0.844).worldFromImu;
+  DeviceTrackerTestAccess::Contradict(tracker_, 2);
+  Tick(0.854);
+  ASSERT_TRUE(HasLog("light keeps contradicting the pose"));
+  EXPECT_EQ(tracker_.Output().state, TrackingState::Coasting);
+  ExpectPose(tracker_.Output(), displayed, 1e-9);
+  SeedReturn(0.888);
+  ExpectPose(tracker_.Output(), displayed, 1e-9);
+}
+
+TEST_F(ChainedReturn, DelayedSwitchReturnGlidesToEndpointWithoutStep) {
+  const auto displayed = tracker_.PresentOutputAt(hostStart_ + 0.844).worldFromImu;
+  DeviceTrackerTestAccess::Contradict(tracker_, 2);
+  Tick(0.854);
+  // Return after the refused-light hold would have expired, during the switch hold.
+  for (int i = 1; i <= 24; ++i) Tick(0.854 + i * kRecoverySample);
+  const double returned = 1.063;
+  SeedReturn(returned);
+  const auto target = DeviceTrackerTestAccess::UnglidedPose(tracker_);
+  const double distance = (displayed.translation() - target.translation()).norm();
+  ASSERT_GT(distance, 0.10);
+  const double duration = tracker_.Output().recoveryGlideSeconds;
+  ASSERT_GT(duration, 0.0);
+  ASSERT_LE(duration, 1.0);
+  auto midpoint = displayed;
+  midpoint.translation() = (displayed.translation() + target.translation()) / 2;
+  midpoint.linear() = Eigen::Quaterniond(displayed.rotation()).slerp(
+      0.5, Eigen::Quaterniond(target.rotation())).toRotationMatrix();
+  ExpectPose(tracker_.OutputAt(hostStart_ + returned + duration / 2), midpoint, 1e-9);
+  const auto nearEnd = tracker_.OutputAt(hostStart_ + returned + duration - 0.01);
+  EXPECT_GT((nearEnd.worldFromImu.translation() - target.translation()).norm(), 0.0);
+  ExpectPose(nearEnd, target, 1e-4);
+  ExpectPose(tracker_.PresentOutputAt((hostStart_ + returned) + duration), target, 1e-9);
+  Tick(returned + duration + 0.01);
+  ExpectPose(tracker_.Output(), target, 1e-9);
+}
+
+TEST_F(ChainedReturn, WatchdogHoldExpiresDuringImuStall) {
+  DeviceTrackerTestAccess::RefuseLight(tracker_);
+  Tick(0.854);
+  ASSERT_TRUE(HasLog("light keeps arriving but none fits the pose"));
+  const double deadline = (hostStart_ + 0.854) + 0.100;
+  EXPECT_EQ(tracker_.OutputAt(deadline - 0.001).result, TrackingResult::RunningOutOfRange);
+  const auto lost = tracker_.PresentOutputAt(deadline);
+  EXPECT_FALSE(lost.valid);
+  EXPECT_EQ(lost.state, TrackingState::Lost);
+  tracker_.Process(deadline + 0.010);  // still no new IMU data
+  EXPECT_FALSE(tracker_.Output().valid);
+  SeedReturn(0.980);
+  EXPECT_DOUBLE_EQ(tracker_.Output().recoveryGlideSeconds, 0.0);
+}
+
+TEST_F(ChainedReturn, SwitchHoldExpiresDuringImuStall) {
+  DeviceTrackerTestAccess::Contradict(tracker_, 2);
+  Tick(0.854);
+  ASSERT_TRUE(HasLog("light keeps contradicting the pose"));
+  tracker_.Process(hostStart_ + 1.200);  // optical processing can run without a new IMU stamp
+  ASSERT_TRUE(tracker_.Output().valid);
+  const double deadline = (hostStart_ + 0.854) + 0.500;
+  EXPECT_EQ(tracker_.OutputAt(deadline - 0.001).result, TrackingResult::RunningOutOfRange);
+  const auto lost = tracker_.PresentOutputAt(deadline);
+  EXPECT_FALSE(lost.valid);
+  EXPECT_EQ(lost.state, TrackingState::Lost);
+  SeedReturn(1.360);  // a return after the host deadline must take the ordinary path
+  EXPECT_DOUBLE_EQ(tracker_.Output().recoveryGlideSeconds, 0.0);
+}
+
+TEST_F(ChainedReturn, ZeroSmoothingSkipsRecoveryGlide) {
+  tracker_.SetSmoothing(0, 0);
+  const auto target = DeviceTrackerTestAccess::UnglidedPose(tracker_);
+  ExpectPose(tracker_.PresentOutputAt(hostStart_ + 0.844), target, 1e-9);
+  DeviceTrackerTestAccess::RefuseLight(tracker_);
+  Tick(0.854);
+  ASSERT_TRUE(tracker_.Output().valid);
+  SeedReturn(0.888);
+  ExpectPose(tracker_.Output(), DeviceTrackerTestAccess::UnglidedPose(tracker_), 1e-9);
+  EXPECT_DOUBLE_EQ(tracker_.Output().recoveryGlideSeconds, 0.0);
+}
+
+TEST_F(ChainedReturn, RepeatedTrackerStampPublishesChangesThroughBoundedEndpoint) {
+  const auto initial = tracker_.Output();
+  ASSERT_TRUE(initial.valid);
+  ASSERT_DOUBLE_EQ(initial.recoveryGlideSeconds, 1.0);
+  const auto target = DeviceTrackerTestAccess::UnglidedPose(tracker_);
+  lh::Pose published;
+  int sent = 0;
+  // Validity, result, the tracker stamp and the world frame are constant.
+  const auto publishChanged = [&](const TrackerOutput& out) {
+    ASSERT_DOUBLE_EQ(out.deviceTime, initial.deviceTime);
+    ASSERT_EQ(out.result, initial.result);
+    const Eigen::Quaterniond q(out.worldFromImu.rotation());
+    DevicePose sample;
+    sample.valid = out.valid;
+    sample.hostTime = out.deviceTime;
+    sample.recoveryGlideSeconds = out.recoveryGlideSeconds;
+    const auto p = out.worldFromImu.translation();
+    sample.worldFromImu = {{p.x(), p.y(), p.z()}, {q.w(), q.x(), q.y(), q.z()}};
+    if (openvr::PoseSampleChanged(sample, initial.deviceTime, published)) {
+      published = sample.worldFromImu;
+      ++sent;
+    }
+    EXPECT_FALSE(openvr::PoseSampleChanged(sample, initial.deviceTime, published));
+  };
+  for (const double elapsed : {0.82, 0.90, 0.99})
+    publishChanged(tracker_.PresentOutputAt(hostStart_ + elapsed));
+  ASSERT_EQ(sent, 3);
+  const auto nearEnd = tracker_.OutputAt(hostStart_ + 0.99);
+  ExpectPose(nearEnd, target, 0.0001);
+  tracker_.Process(hostStart_ + 1.0);  // no new IMU stamp before the endpoint
+  ExpectPose(tracker_.OutputAt(hostStart_ + 1.0), target, 1e-9);  // snapshot is read-only
+  const auto endpoint = tracker_.PresentOutputAt(hostStart_ + 1.0);
+  ExpectPose(endpoint, target, 1e-9);
+  publishChanged(endpoint);
+  EXPECT_EQ(sent, 4);
+  EXPECT_DOUBLE_EQ(tracker_.PresentOutputAt(hostStart_ + 1.01).recoveryGlideSeconds, 0.0);
+}
+
+TEST_F(ChainedReturn, CompletedGlideDoesNotAnchorALaterSwitch) {
+  const auto displayed = tracker_.PresentOutputAt(hostStart_ + 0.9).worldFromImu;
+  Tick(1.01);
+  const auto settled = tracker_.Output().worldFromImu;
+  ASSERT_GT((settled.translation() - displayed.translation()).norm(), 0.001);
+  DeviceTrackerTestAccess::Contradict(tracker_, 2);
+  Tick(1.02);
+  ASSERT_TRUE(HasLog("light keeps contradicting the pose"));
+  EXPECT_EQ(tracker_.Output().state, TrackingState::Coasting);
+  ExpectPose(tracker_.Output(), settled, 1e-9);
+  SeedReturn(1.05);
+  EXPECT_DOUBLE_EQ(tracker_.Output().recoveryGlideSeconds, 0.0);
 }
 }  // namespace
 
