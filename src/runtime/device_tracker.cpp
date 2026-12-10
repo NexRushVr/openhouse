@@ -87,6 +87,8 @@ void DeviceTracker::ResetFilter() {
   ++lightDiag_.resets;
   filter_ = std::make_unique<LighthouseDirect>(model_);
   refusedLit_ = 0;
+  refusedLightResetAt_.reset();
+  refusedLightGlideUntil_ = -1e9;
   calibratedAt_ = 0;
   // LH_STOCK_FILTER: the verified stock behaviour, for A/B comparisons.
   static const bool stock = std::getenv("LH_STOCK_FILTER") != nullptr;
@@ -843,8 +845,15 @@ void DeviceTracker::CheckHealth() {
   // and rotation spikes: what it lost was tracking on a wrong pose).
   if (refusedLit_ >= 8 && Now() - filter_->LastOpticalTime() > kRefusedLightReset) {
     Log("light keeps arriving but none fits the pose: reacquiring");
+    const double resetAt = Now();
     if (calm_) carry_ = calm_;
     ResetFilter();
+    if (smoothOutput_ && output_.valid) {
+      refusedLightResetAt_ = resetAt;
+      switchedAt_.reset();
+      heldPose_.reset();
+      coastAnchor_.reset();
+    }
     return;
   }
   const std::string reason = filter_->HealthCheck(stale ? filter_->Time() + 0.25 : Now());
@@ -975,15 +984,19 @@ TrackerOutput DeviceTracker::RawOutput() const {
 //    snapped back when light returned). Orientation stays the IMU's.
 void DeviceTracker::UpdateOutput() {
   TrackerOutput raw = RawOutput();
-  // A deliberate primary switch (CheckHealth) reacquires within ~0.1 s: hold the last
-  // pose as coasting meanwhile instead of telling the host the device is lost.
-  if (!raw.valid && output_.valid && switchedAt_ && Now() - *switchedAt_ < 0.5) {
+  const double now = Now();
+  constexpr double kRefusedLightHold = 0.1;
+  const double sinceReset = refusedLightResetAt_ ? now - *refusedLightResetAt_ : kRefusedLightHold;
+  const bool bridgeReset = sinceReset >= 0 && sinceReset < kRefusedLightHold;
+  if (raw.valid || !bridgeReset) refusedLightResetAt_.reset();
+  // Keep publishing the last pose as out of range during a short reset or a primary switch.
+  if (!raw.valid && output_.valid && (bridgeReset || (switchedAt_ && now - *switchedAt_ < 0.5))) {
     output_.state = TrackingState::Coasting;
     output_.result = TrackingResult::RunningOutOfRange;
     output_.velocity.setZero();
     output_.angularVelocity.setZero();
     output_.acceleration.setZero();
-    lastSmoothAt_ = Now();  // the glide afterwards starts from this held pose, not the gap
+    lastSmoothAt_ = now;  // the glide starts from this held pose
     return;
   }
   if (raw.valid) switchedAt_.reset();
@@ -991,6 +1004,7 @@ void DeviceTracker::UpdateOutput() {
     haveSmooth_ = false;
     coastAnchor_.reset();
     if (!raw.valid) {
+      refusedLightGlideUntil_ = -1e9;
       // A held pose belongs to the old valid track. If the device was moved while
       // lost, keeping it makes the first valid output after reacquisition reuse the
       // old location (including while the new primary base is still unlocated).
@@ -1002,13 +1016,22 @@ void DeviceTracker::UpdateOutput() {
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
-  if (!haveSmooth_) {
+  if (bridgeReset) {
+    // A newly bootstrapped filter can have a discontinuous clock as well as pose.
+    // Seed from the published pose before looking at the filter timestep.
+    haveSmooth_ = true;
+    offsetP_ = output_.worldFromImu.translation() - p;
+    offsetQ_ = (Eigen::Quaterniond(output_.worldFromImu.rotation()) * q.conjugate()).normalized();
+    refusedLightGlideUntil_ = now + kHandoverGlideFor;
+  } else if (!haveSmooth_) {
     haveSmooth_ = true;
     offsetP_.setZero();
     offsetQ_.setIdentity();
   } else {
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
-    if (dt > 0 && dt < 0.25) {
+    const bool consecutive = dt > 0 && dt < 0.25;
+    const bool glideAfterReset = lastSmoothAt_ < refusedLightGlideUntil_;
+    if (consecutive) {
       // Where the last raw pose was heading; what it can't explain is a jump. The mean of
       // the two velocities, so acceleration within the step (a head starting to turn)
       // reads as motion rather than as a jump.
@@ -1031,6 +1054,8 @@ void DeviceTracker::UpdateOutput() {
       if (jumpP.norm() > threshP) offsetP_ -= jumpP;
       if (Eigen::AngleAxisd(jumpQ).angle() > threshQ)
         offsetQ_ = offsetQ_ * jumpQ.conjugate();
+    }
+    if (consecutive || glideAfterReset) {
       // Corrections over 10 cm glide 2.5x slower (they were jumps of a wrong pose).
       double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
       double tauQ = smoothRotation_;
@@ -1039,31 +1064,36 @@ void DeviceTracker::UpdateOutput() {
       // That glides, slowly and whatever the smoothing setting: at 5 ms each switch was a snap of the view, at 60 ms
       // still a wobble (worst kick per switch 2.6 mm median), at 0.25 s 0.9 mm, under the frame-to-frame motion.
       // Holding the filter to the room instead, to avoid the disagreement, made tracking worse everywhere else.
-      if (Now() - handedOverAt_ < kHandoverGlideFor) {
+      if (glideAfterReset || now - handedOverAt_ < kHandoverGlideFor) {
         tauP = std::max(tauP, kHandoverGlide);
         tauQ = std::max(tauQ, kHandoverGlide);
       }
       // The glide runs on output time: dt is filter time, and across a reacquire it
       // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
       // (vrchat-01: an 18 cm step).
-      const double step = std::clamp(Now() - lastSmoothAt_, 0.0, dt);
+      const double elapsed = std::max(0.0, now - lastSmoothAt_);
+      const double step = glideAfterReset ? elapsed : std::min(elapsed, dt);
+      // Taper the tail of the reset glide to zero by the handoff deadline.
+      const double remaining = glideAfterReset
+          ? std::max(0.0, 1.0 - step / (refusedLightGlideUntil_ - lastSmoothAt_))
+          : 1.0;
       const double keepP = tauP > 0 ? std::exp(-step / tauP) : 0.0;
       const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
-      offsetP_ *= keepP;
-      offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
+      offsetP_ *= std::min(keepP, remaining);
+      offsetQ_ = Eigen::Quaterniond::Identity().slerp(std::min(keepQ, remaining), offsetQ_);
     } else if (dt >= 0.25 || dt < -0.25) {
       offsetP_.setZero();
       offsetQ_.setIdentity();
     }
   }
   lastRaw_ = raw;
-  lastSmoothAt_ = Now();
+  lastSmoothAt_ = now;
   TrackerOutput out = raw;
   Eigen::Vector3d outP = p + offsetP_;
   Eigen::Quaterniond outQ = (offsetQ_ * q).normalized();
   // Still: the pose it came to rest at, whatever few-sensor optics (one base, a side
   // on the sheet) make of it meanwhile (live: 21 cm of depth drift on a bed).
-  if (still_ && holdStill_ && allowHold_) {
+  if (still_ && holdStill_ && allowHold_ && now >= refusedLightGlideUntil_) {
     if (!heldPose_) heldPose_ = Eigen::Isometry3d(Eigen::Translation3d(outP) * outQ);
     offsetP_ = heldPose_->translation() - p;  // moving off glides from here
     offsetQ_ = (Eigen::Quaterniond(heldPose_->rotation()) * q.conjugate()).normalized();
