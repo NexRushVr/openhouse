@@ -61,6 +61,20 @@
 #define DML_VERSION        DML_VERSION_HTC
 #endif        /* radio fw version reported for 'X' (HTC: 0x576B0104) */
 #define DML_AIR_UPD        0xF0u              /* downlink/uplink frame op: radio's own updater */
+/* Link keys are off: radios ignore a key they stored and take no new one, so any dongle listing a device may update
+   it; dongles hand out none (they still tag for a radio that has one, so its own dongle can update it onto a
+   radio without keys). Dongle images stay signed (ohsign.h). AU_KEYS=1 builds them back in. */
+#if !defined(AU_KEYS) && !defined(AU_NO_KX)
+#define AU_NO_KX 1
+#endif
+/* Testing switches (dongle cmd 0x4B, air 'q'; RAM only, off after a restart). Changes made after dongle 0x0038 /
+   radio 0x6A00002B that testers' setups lost packets with are off by default since 0x0054 / 0x6A000038 (as in
+   1.0.5); each switch turns one back on, to find which one costs a setup its packets. */
+#define DML_TST_KEYS_OFF   0x01u              /* link keys: no new keys, a radio's own key ignored until it restarts */
+#define DML_TST_LONG_PRE   0x02u              /* 16-bit preamble both ways for the Index family (8, as in 1.0.5) */
+#define DML_TST_TOPUP      0x04u              /* radios top up an armed answer just before the poll */
+#define DML_TST_CH_NEW     0x08u              /* dongle drops a channel at 4 points over typical (8, as in 1.0.5) */
+#define DML_TST_RADIO      0x07u              /* the switches the radios take */
 #define DML_JOIN_CHANNEL   80                 /* 2480 MHz */
 #define DML_JOIN_BASE      0x4F484A4Eu        /* "OHJN" */
 #define DML_JOIN_PREFIX    0x5Au

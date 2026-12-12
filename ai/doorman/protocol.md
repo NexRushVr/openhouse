@@ -309,6 +309,7 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | 0x48 | forget a list entry (0x003B+) `[index]`: its slot (if it has one) is freed |
 | 0x49 | set a list entry's name (0x003B+) `[index][len][UTF-8, up to 43 B]` |
 | 0x4A | low latency (0x0051+) `[0 off / 1 on, 0xFF reads]` -> `[state][each slot's radio state, 0xFF unknown]`; RAM at once, flash once nothing is connected (role flags bits 2-3, nonzero = on) |
+| 0x4B | testing switches (0x0052+) `[DML_TST_* bits, 0xFF reads]` -> `[switches][each slot's radio state, 0xFF unknown]`; RAM only. 0x01 link keys off (moot since 0x0053: keys are off by default), and from 0x0054 / radios 0x6A000038 three changes that are off by default (as in 1.0.5) turned back on: 0x02 16-bit preamble for the Index family, 0x04 radios top up answers, 0x08 channel drop at 4 points (default 8). Radios 0x6A000036+ / 0x0A000029+ take air 'q' `[bits & 0x07]` -> `'q' [state]`, RAM only |
 
 Pairing list (dongle 0x003B+): up to 64 devices paired, the 10 slots each bound to one. A device keeps its slot. A
 paired device without one (a spare) takes a free slot, else the slot whose device has been off longest (3 s at

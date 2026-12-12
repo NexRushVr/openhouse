@@ -79,6 +79,21 @@ static void timer_init(void)
   NRF_TIMER0->TASKS_CLEAR = 1; NRF_TIMER0->TASKS_START = 1;
 }
 static uint32_t now_us(void) { NRF_TIMER0->TASKS_CAPTURE[0] = 1; return NRF_TIMER0->CC[0]; }
+/* Testing switches from the dongle (air 'q', DML_TST_*): RAM only, so a restart is back to normal. au_held: its link
+   key set aside by DML_TST_KEYS_OFF (kept in flash and RAM, taken back when the switch goes off). */
+static uint8_t tst_flags, au_held;
+static void radio_pcnf0(void)
+{
+#ifdef DML_IDX
+  /* 16-bit preamble: ~4 points less loss at the edge of range; receivers take both lengths (any dongle). Off
+     by default (DML_TST_LONG_PRE) */
+  if (tst_flags & DML_TST_LONG_PRE) {
+    NRF_RADIO->PCNF0 = (8 << RADIO_PCNF0_LFLEN_Pos) | (RADIO_PCNF0_PLEN_16bit << RADIO_PCNF0_PLEN_Pos);
+    return;
+  }
+#endif
+  NRF_RADIO->PCNF0 = 8 << RADIO_PCNF0_LFLEN_Pos;
+}
 
 /* ---------------- watchdog / boot counter ---------------- */
 typedef struct { uint32_t magic, quick_boots, sum; } boot_rec_t;
@@ -1222,12 +1237,7 @@ static void radio_setup(void)
   NRF_PPI->CHENSET = 1u << 26;                               /* pre-set: RADIO ADDRESS -> TIMER0 CAPTURE[1] */
   NRF_RADIO->MODE = RADIO_MODE_MODE_Nrf_2Mbit;
   NRF_RADIO->TXPOWER = RADIO_TXPOWER_TXPOWER_Pos4dBm;
-#ifdef DML_IDX
-  /* 16-bit preamble: ~4 points less loss at the edge of range; receivers take both lengths (any dongle) */
-  NRF_RADIO->PCNF0 = (8 << RADIO_PCNF0_LFLEN_Pos) | (RADIO_PCNF0_PLEN_16bit << RADIO_PCNF0_PLEN_Pos);
-#else
-  NRF_RADIO->PCNF0 = 8 << RADIO_PCNF0_LFLEN_Pos;
-#endif
+  radio_pcnf0();
   NRF_RADIO->PCNF1 = (DML_MAXLEN << RADIO_PCNF1_MAXLEN_Pos) | (4 << RADIO_PCNF1_BALEN_Pos) |
                      (RADIO_PCNF1_ENDIAN_Big << RADIO_PCNF1_ENDIAN_Pos);
   NRF_RADIO->CRCCNF = 2; NRF_RADIO->CRCINIT = 0xFFFF; NRF_RADIO->CRCPOLY = 0x11021;
@@ -1325,6 +1335,9 @@ static void key_write(uint32_t page, const key_rec_t *k)   /* only ever the two 
 }
 __attribute__((noipa)) static void key_load(void)          /* at boot: the newest copy, and both copies made whole */
 {
+#ifdef AU_NO_KX
+  return;                                                  /* link keys off (doorman_link.h): a stored key is left unused */
+#endif
   const int a = key_valid(KEY_PAGE_A), b = key_valid(KEY_PAGE_B);
   if (!a && !b) return;
   const key_rec_t *ka = (const key_rec_t *)KEY_PAGE_A, *kb = (const key_rec_t *)KEY_PAGE_B;
@@ -1401,6 +1414,7 @@ static int down_auth(const uint8_t *p, int len, int *start)
       if (n < 2) return 0;
       const uint8_t op = p[i + 2];
       if (op == 'Y' || op == 'Z' || op == '[' || op == 'U' || op == 'k' || (op == 'w' && !kx)) return 0;
+      if (op == 'q' && n >= 3 && (p[i + 3] & DML_TST_KEYS_OFF)) return 0;   /* its key off: only from its dongle */
     }
     i += 1 + n;
   }
@@ -1410,6 +1424,9 @@ static void auth_air(const uint8_t *f, uint8_t n)          /* the exchange's fra
 {
   if (f[1] == 'n') AU->n_due = 1;
   else if (f[1] == 'k') { if (AU->keyed) AU->confirm_due = 1; }   /* (tagged: down_auth) its dongle saved the key */
+#ifdef AU_NO_KX
+  else if (f[1] == 'w') return;                            /* link keys off: none taken */
+#endif
   else if (f[1] == 'w' && n == 18 && auth_keyable() && joined) {   /* the key, plainly: kept once a POLL tagged */
     memcpy(AU->pend, f + 2, 16); AU->pend_ok = 1;                    /* with it shows the dongle has it too */
   }
@@ -1550,7 +1567,7 @@ static uint8_t topup_off;
 static void top_up(void)
 {
   const uint8_t b = fresh_b;
-  if (topup_off || b != armed || rstate != R_RX || heard || isr_heard || ans_ptr != (uint32_t)pb[b]) return;
+  if (topup_off || !(tst_flags & DML_TST_TOPUP) || b != armed || rstate != R_RX || heard || isr_heard || ans_ptr != (uint32_t)pb[b]) return;
   uint8_t *p = pb[b] + 1;
   int len = pb[b][0];
 #ifdef DML_IDX
@@ -1682,6 +1699,16 @@ __attribute__((noipa)) static void air_update(const uint8_t *f, uint8_t n)   /* 
     for (int i = 0; i < OPS_N; i++) memcpy(x + 36 + 4 * i, ops_log[(ops_head + i) % OPS_N], 4);   /* oldest first */
     air_reply(x, 36 + 4 * OPS_N); return;
 #endif
+  }
+  case 'q': {                                              /* testing switches: [DML_TST_* / 0xFF: just ask] -> them */
+    if (n > 2 && f[2] != 0xFF) {
+      tst_flags = f[2] & DML_TST_RADIO;
+      radio_pcnf0();                                       /* (read when the radio next starts) */
+      if ((tst_flags & DML_TST_KEYS_OFF) && AU->keyed) { AU->keyed = 0; au_held = 1; AU->n_due = 1; }   /* RAM only */
+      else if (!(tst_flags & DML_TST_KEYS_OFF) && au_held) { AU->keyed = 1; AU->proven = 1; au_held = 0; AU->n_due = 1; }
+    }
+    uint8_t x[3] = { DML_AIR_UPD, 'q', tst_flags };
+    air_reply(x, 3); return;
   }
   case 'Q': {                                              /* low latency: [0 off / 1 on / other: just ask] -> state */
     if (n > 2 && f[2] <= 1) lat_level = f[2];
