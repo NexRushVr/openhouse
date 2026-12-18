@@ -172,8 +172,10 @@ invalidate the pair. Roles here are configured roles, including controllers
 configured as generic trackers. Check WARN messages in Double trackers.
 
 Fused keeps a fresh primary unchanged until a failover. A fresh, confirmed
-secondary can take over when the primary is invalid or has been dark or
-coasting for more than 50 ms. When the primary returns, the secondary can
+secondary can take over when the primary is invalid, its report is dated
+1 s or more off, it has had no light for more than 170 ms, or it has been
+coasting for more than 50 ms. Report delay alone never starts a failover.
+When the primary returns, the secondary can
 carry through 60 ms of agreement, for at most three seconds after a fresh
 return. Losing confirmation ends the wait immediately. The primary then
 supplies the motion while any remaining position and rotation error is
