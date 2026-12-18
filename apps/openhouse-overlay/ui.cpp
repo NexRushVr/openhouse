@@ -1899,7 +1899,7 @@ void Ui::DoubleTrackers(const State& s) {
     else if (active && (!learned || checking) && message.empty()) {
       if (!row.value("stationsReady", s.room.settled)) ImGui::TextWrapped("%s", TR("Waiting for the level and the stations used by this pair to settle."));
       // A first learn needs a common turn, even after Re-learn on an unlearned pair.
-      else if (row.value("learnTurn", false)) ImGui::TextWrapped("%s", TR("Learning the pair: turn your upper body slowly, keeping it stiff."));
+      else if (row.value("learnTurn", false)) ImGui::TextWrapped("%s", TR("Learning the pair: slowly turn your whole body, keeping both trackers firmly mounted."));
       else if (checking) ImGui::TextWrapped("%s", TR("Checking new offset. Keep both trackers in view and firmly mounted."));
       else ImGui::TextWrapped("%s", TR("Learning offset. Keep both trackers in view for half a second."));
     }
@@ -1907,8 +1907,9 @@ void Ui::DoubleTrackers(const State& s) {
       if (row.value("conflict", false)) warning(TR("Trackers disagree. Check both mounts and visibility."));
       const auto& carrier = row.at("carrier");
       const auto* label = carrier == "primary" ? TR("Primary") : carrier == "second" ? TR("Second") : TR("Lost");
-      ImGui::Text(TR("%s   %.0f%% / %.0f%%   offset %.1f cm"), label,
-                  100 * row.value("primary", 0.), 100 * row.value("secondary", 0.), 100 * row.value("offset", 0.));
+      const double primaryShare = row.value(NOTR("primary"), 0.), secondShare = row.value(NOTR("secondary"), 0.);
+      const double offset = row.value(NOTR("offset"), 0.);
+      ImGui::Text(TR("%s   %.0f%% / %.0f%%   offset %.1f cm"), label, 100 * primaryShare, 100 * secondShare, 100 * offset);
       const double gap = row.value("distance", -1.), angle = row.value("degrees", -1.);
       if (gap >= 0) ImGui::TextColored(gap > .03 || angle > 5 ? kWarn : kInfo,
                                       TR("Difference %.1f cm / %.1f deg"), gap * 100, angle);

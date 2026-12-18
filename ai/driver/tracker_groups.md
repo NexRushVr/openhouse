@@ -24,7 +24,7 @@ can carry, use H to close any remaining display error.
   R marks the first fresh poll after interruption. T takes precedence over
   R or F on A when B carried the preceding poll, including while waiting.
 - C means valid but no longer fresh. Report delay or a future date alone
-  keeps a Tracking A in C however long it lasts. D starts beyond 170 ms
+  keeps a Tracking A in C until the date is 1 s old (X below). D starts beyond 170 ms
   light age at the sample, or after more than 50 ms in a valid state
   other than Tracking. The filter itself leaves Tracking only after
   250 ms without light. X includes disconnected, missing, disabled,
