@@ -1898,6 +1898,8 @@ void Ui::DoubleTrackers(const State& s) {
     else if (!active && message.empty() && !row.value("shadowFailed", false)) ImGui::TextColored(kWarn, "%s", TR("Group ignored"));
     else if (active && (!learned || checking) && message.empty()) {
       if (!row.value("stationsReady", s.room.settled)) ImGui::TextWrapped("%s", TR("Waiting for the level and the stations used by this pair to settle."));
+      // A first learn needs a common turn, even after Re-learn on an unlearned pair.
+      else if (row.value("learnTurn", false)) ImGui::TextWrapped("%s", TR("Learning the pair: turn your upper body slowly, keeping it stiff."));
       else if (checking) ImGui::TextWrapped("%s", TR("Checking new offset. Keep both trackers in view and firmly mounted."));
       else ImGui::TextWrapped("%s", TR("Learning offset. Keep both trackers in view for half a second."));
     }
