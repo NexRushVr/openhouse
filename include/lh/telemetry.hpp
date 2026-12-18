@@ -67,7 +67,8 @@
 // Tracker group settings and commands:
 //                       "trackerGroups":[{"name","serials","enabled","mode","wrongRole","learned","confirmed","carrier",
 //                                         "primary","secondary","offset","distance","degrees",
-//                                         "relearning","warning","conflict"}],
+//                                         "relearning","warning","conflict","waiting","shadowFailed",
+//                                         "stationsReady","learnTurn"}],
 //                       "trackerGroupWarnings":[...],"trackerGroupPrimaries":[...],
 //   {"type":"command","id":N,"cmd":"editTrackerGroup","previous":row|null,"group":row|null}
 //       A row contains name, serials and enabled, with optional mode. Null adds (previous) or removes (group).
