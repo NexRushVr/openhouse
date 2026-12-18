@@ -2579,6 +2579,33 @@ TEST_F(GroupSettings, CapIsLoggedOnceAndNeverSnapsTheDisplay) {
     if (level == LogLevel::Warn && message.find("primary return timed out") != std::string::npos) ++caps;
   });
   pair.Configure({{"trackerGroups", {Row()}}});
+  auto poll = [&](double t, double x, bool valid = true) {
+    std::vector<DeviceUpdate> inputs{Tracker(kPrimary, x), Tracker(kSecond, 1.18)};
+    inputs[0].pose.valid = valid;
+    inputs[0].pose.hostTime = inputs[1].pose.hostTime = t;
+    pair.Publish(inputs, t);
+    return Position(inputs[0].pose).x();
+  };
+  for (int i = 0; i < 70; ++i) poll(1 + .01 * i, 1);
+  poll(1.7, 1, false);
+  for (double t : {1.71, 2.71, 4.701, 4.701, 4.700}) EXPECT_NEAR(poll(t, 1.02), 1, 1e-9);
+  EXPECT_EQ(caps, 0);
+  EXPECT_NEAR(poll(4.71, 1.02), 1.0135, 1e-9);
+  EXPECT_EQ(caps, 1);
+  EXPECT_NEAR(poll(4.71, 1.02), 1.0135, 1e-9);
+  for (int i = 1; i <= 100; ++i)
+    EXPECT_NEAR(poll(4.71 + .01 * i, 1.02), std::min(1.02, 1.0135 + .015 * i), 1e-9);
+  EXPECT_EQ(caps, 1);
+}
+
+TEST_F(GroupSettings, CapReleasesAtThreeSecondsWhenPrimaryIsNotFresh) {
+  // The 3 s ownership cap must hold even when the returned primary is
+  // between fresh and stale at the deadline (sweep gaps, 31-50 ms ages).
+  int caps = 0;
+  openvr::TrackerGroups pair([&](LogLevel level, const std::string& message) {
+    if (level == LogLevel::Warn && message.find("primary return timed out") != std::string::npos) ++caps;
+  });
+  pair.Configure({{"trackerGroups", {Row()}}});
   auto poll = [&](double t, double x, bool valid = true, double age = .005) {
     std::vector<DeviceUpdate> inputs{Tracker(kPrimary, x), Tracker(kSecond, 1.18)};
     inputs[0].pose.lightAge = age;
@@ -2589,16 +2616,6 @@ TEST_F(GroupSettings, CapIsLoggedOnceAndNeverSnapsTheDisplay) {
   };
   for (int i = 0; i < 70; ++i) poll(1 + .01 * i, 1);
   const auto learned = pair;
-  poll(1.7, 1, false);
-  for (double t : {1.71, 2.71, 4.701, 4.701, 4.700}) EXPECT_NEAR(poll(t, 1.02), 1, 1e-9);
-  EXPECT_EQ(caps, 0);
-  EXPECT_NEAR(poll(4.71, 1.02), 1.0135, 1e-9);
-  EXPECT_EQ(caps, 1);
-  EXPECT_NEAR(poll(4.71, 1.02), 1.0135, 1e-9);
-  for (int i = 1; i <= 100; ++i)
-    EXPECT_NEAR(poll(4.71 + .01 * i, 1.02), std::min(1.02, 1.0135 + .015 * i), 1e-9);
-  EXPECT_EQ(caps, 1);
-
   for (double age : {0., .031, .040, .050}) {
     SCOPED_TRACE(age);
     const int before = caps;
@@ -2610,7 +2627,7 @@ TEST_F(GroupSettings, CapIsLoggedOnceAndNeverSnapsTheDisplay) {
       // Zero selects a 40 ms age every fourth poll, including the deadline.
       const double light = !i ? .005 : age ? age : (i % 4 == 0 ? .040 : .005);
       const double x = poll(start + i * .01, 1.02, true, light);
-      ASSERT_EQ(pair.Status()[0]["carrier"], i < 300 ? "second" : "primary");
+      ASSERT_EQ(pair.Status()[0]["carrier"], i < 300 ? "second" : "primary") << "poll " << i;
       EXPECT_EQ(caps, before + (i >= 300));
       EXPECT_LE(std::abs(x - previous), .015 + 1e-9);
       previous = x;
