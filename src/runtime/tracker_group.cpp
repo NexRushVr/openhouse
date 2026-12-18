@@ -9,7 +9,7 @@ namespace {
 using V = Eigen::Vector3d;
 using Q = Eigen::Quaterniond;
 using Vec = std::array<double, 3>;
-constexpr double kFresh = .030, kStale = .050, kFadeEnd = .100;
+constexpr double kFresh = .030, kStale = .050, kFadeEnd = .100, kBeyondFade = .170, kDeliveryTimeout = 1.;
 // Twin p99 to sustained agreement or peer loss was 2.926 s.
 constexpr double kAgreement = .060, kReturnCap = 3.;
 constexpr double kCorrectionStep = .010, kLead = .002;
@@ -268,13 +268,18 @@ DeviceUpdate TrackerGroup::Present(const DeviceUpdate& primary, const DeviceUpda
     st.offset = Vector(secondaryFromPrimary_.position).norm();
   }
 
-  // The only carrier decision. A coasting pose may keep receiving hits
-  // without moving, so time the coast as well as the last accepted light.
-  if (!a.usable || p.state != TrackingState::Coasting) coastSince_ = -1;
+  // The only carrier decision. Report delay or an early date never starts
+  // a failover while A is Tracking: A's own pose, stopped at its 50 ms
+  // projection, stayed closer than any spare-derived pose on a recorded chest pair. Only a
+  // date as far off as the 1 s delivery timeout, which every delivery stall
+  // reaches, makes A invalid. The filter leaves Tracking only after 250 ms
+  // without light, so also end the fade at 170 ms light age. A coasting pose
+  // may keep receiving hits without moving, so time the coast as well.
+  if (!a.usable || p.state == TrackingState::Tracking) coastSince_ = -1;
   else if (coastSince_ < 0) coastSince_ = now;
-  const bool dark = a.age > kStale || (coastSince_ >= 0 && now - coastSince_ > kStale);
+  const bool dark = p.lightAge > kBeyondFade || (coastSince_ >= 0 && now - coastSince_ > kStale);
   const bool wasB = st.secondary != 0;
-  const bool outage = !a.timed || dark;
+  const bool outage = !a.usable || std::abs(now - p.hostTime) >= kDeliveryTimeout || dark;
   // Only an existing failover may keep B while A is fresh. Bridge short
   // gaps in A's sweeps on B, but require uninterrupted evidence to release.
   if (!wasB || !b.fresh || outage) returnedAt_ = -1;

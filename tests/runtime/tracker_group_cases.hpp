@@ -1,11 +1,12 @@
 #pragma once
 
 // Shared inputs and independent, fixed-rate oracle for the filter and the
-// DriverPose callback harnesses. C is 80 ms. Gap is a 40 ms setup poll.
+// DriverPose callback harnesses. C is a Tracking A at 80 ms light age, which
+// no longer starts failover. D coasts at 240 ms. Gap is a 40 ms setup poll.
 namespace occlusion {
 enum Kind { F, C, D, X, R, U, T, Gap };
 constexpr int kCells = 7 * 6;
-constexpr const char* kRules[] = {"AAAAAA", "BPPPBP", "BPPPBP", "BLLLBL", "HHHHHA", "AAAAAA", "KHHHHA"};
+constexpr const char* kRules[] = {"AAAAAA", "PPPPPP", "BPPPBP", "BLLLBL", "HHHHHA", "AAAAAA", "KHHHHA"};
 constexpr bool Lit(int k) { return k == F || k == R || k == T || k == U; }
 
 struct Expect {
@@ -24,7 +25,9 @@ bool Transition(int from, int to, bool disputed, Poll poll, Reset reset) {
     leftLit = Lit(left);
     rightLit = Lit(right);
     const bool back = leftLit && onB;
-    const char rule = left == Gap ? 'P' : kRules[back ? T : left][right];
+    // A stale Tracking A cannot start failover, but a carrying B keeps
+    // bridging it until A is fresh again, as in row D.
+    const char rule = left == Gap ? 'P' : kRules[back ? T : left == C && onB ? D : left][right];
     if (back && rightLit) ++returning;
     else returning = 0;
     // The injected 160 mm step also breaks B continuity on entry.
