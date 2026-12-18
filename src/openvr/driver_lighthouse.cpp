@@ -3020,17 +3020,19 @@ class Provider : public IServerTrackedDeviceProvider {
   bool UpdateSettings(const std::string& settingsPath, const std::function<bool(nlohmann::json&)>& change) {
     try {
       const auto path = lh::platform::FsPath(settingsPath);
+      // Only settings.json holds the groups; other files (tracker_roles.json) may not exist yet.
+      const bool keepGroups = groups_.HasGroups() && settingsPath == SettingsPath();
       nlohmann::json j = nlohmann::json::object();
       {
         std::ifstream in(path);
         if (in) {
           j = nlohmann::json::parse(in, nullptr, false);
           // Never overwrite a file we can't read: its controllers and roles would be lost.
-          if ((groups_.HasGroups() && in.bad()) || !j.is_object()) {
+          if ((keepGroups && in.bad()) || !j.is_object()) {
             Log("settings " + settingsPath + " isn't valid JSON: not changed");
             return false;
           }
-        } else if (groups_.HasGroups()) {
+        } else if (keepGroups) {
           Log(lh::LogLevel::Warn, "Cannot read settings. Refusing to overwrite " + settingsPath);
           return false;
         }
