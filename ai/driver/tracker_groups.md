@@ -9,10 +9,10 @@ can carry, use H to close any remaining display error.
 
 ## Decision table
 
-| A down / B across | F fresh | C dark/coast | D beyond fade | X invalid | R first fresh | U unlearned |
+| A down / B across | F fresh | C stale | D beyond fade | X invalid | R first fresh | U unlearned |
 |---|---|---|---|---|---|---|
 | F steady fresh | A | A | A | A | A | A |
-| C dark/coast | W | P | P | P | W | P |
+| C stale | P* | P | P | P | P* | P |
 | D beyond fade | B | P | P | P | B | P |
 | X invalid | B | L | L | L | B | L |
 | R first fresh without B carrying | H | H | H | H | H | A |
@@ -23,20 +23,25 @@ can carry, use H to close any remaining display error.
   ahead and accepted light age plus nonnegative report delay <=30 ms.
   R marks the first fresh poll after interruption. T takes precedence over
   R or F on A when B carried the preceding poll, including while waiting.
-- C means valid but no longer fresh, including Coasting with recent hits.
-  D starts beyond 170 ms light age or at 100 ms report delay. Count elapsed
-  coasting as darkness. X includes disconnected, missing, disabled,
-  invalid or ill-dated reports. A finite future A can provide
-  zero-lead fallback without a qualified B. It cannot train or beat B.
+- C means valid but no longer fresh. Report delay or a future date alone
+  keeps a Tracking A in C however long it lasts. D starts beyond 170 ms
+  light age at the sample, or after more than 50 ms in a valid state
+  other than Tracking. The filter itself leaves Tracking only after
+  250 ms without light. X includes disconnected, missing, disabled,
+  invalid or non-finite reports, and a date at least 1 s from the poll,
+  the delivery timeout that every stall reaches. A finite future A in C
+  gives the zero-lead fallback. It cannot train.
+- \* B keeps carrying through C once it carries (below). C never starts
+  a failover.
 - U means no learned pair offset. Either U blocks B, including when A
   is dark. Use A if valid, L otherwise. Learn only on settled fresh pairs.
   Explicit relearn retains the old estimate, subject to I6. A large change
   needs 2 s of stable evidence.
 - A forwards the entire primary. Log disputes over 30 mm or 5 degrees.
-  P is the valid A fallback with prediction limited to 50 ms. W uses P
-  through 50 ms of darkness and B after that. The wait applies to entering
-  failover. Once B carries, keep it through brief A sweep gaps until A
-  is fresh enough to qualify. Invalid A skips the wait.
+  P is the valid A fallback with prediction limited to 50 ms. A coasting
+  A waits 50 ms in C before D. The wait applies to entering failover.
+  Once B carries, keep it through C, including brief A sweep gaps, until
+  A is fresh enough to qualify. X and light age beyond 170 ms skip it.
 - B supplies motion through the learned rigid offset and lever arm. Never
   use a nonfresh B. L is loss, with raw hold and zero prediction on visible
   hosts and hidden invalid pose on SteamVR by default. Preserve the hold, disconnect
@@ -46,7 +51,7 @@ can carry, use H to close any remaining display error.
 - K keeps B carrying until 60 ms of continuous agreement at the host
   time through the learned offset (<=30 mm AND <=5 degrees). A dispute
   ends K immediately. Loss of A freshness or a host gap >50 ms breaks
-  continuous agreement. Start T's clock on A's first fresh poll. A new actual outage (invalid or >50 ms dark)
+  continuous agreement. Start T's clock on A's first fresh poll. A new actual outage (X or D)
   starts another acquisition. Brief A gaps break agreement only.
 - Release to H on the agreeing poll, on the first poll B stops qualifying
   or at the cap, whichever comes first. Log a forced timeout once. If A
@@ -76,7 +81,8 @@ instead gives 7782.032 ms and includes time when B cannot carry.
 2. **I2.** Only an actual failover can start K. Once A returns fresh,
    A carries on the first poll at or beyond T, even between sweeps. T
    bounds B ownership. Any residual display correction uses A exclusively.
-   Calibration, conflict, duplicate dates and host rewinds cannot extend T.
+   Calibration, conflict, duplicate dates, report delay or a future date
+   on a Tracking A, and host rewinds cannot extend T.
 3. **I3.** Predict the previous display by <=50 ms of physical motion.
    During continuous failover and return, limit correction to 1.5 m/s
    and 300 degrees/s times min(host delta,10 ms), at most 15 mm and
@@ -116,6 +122,28 @@ instead gives 7782.032 ms and includes time when B cannot carry.
    than the same bounds. This also protects unversioned replay inputs
    against a sudden step. A silent gradual geometry change during darkness
    cannot be inferred from poses alone. Supply the batch revision.
+
+### Evidence behind the failover trigger
+
+On a recorded chest pair session, A crossed the old 50 ms dark threshold
+2,071 times, 2,051 of them while still Tracking. For report-delay and
+light-age spans A's own pose, stopped at its 50 ms projection, was
+0.39 mm / 0.10 degrees p50 from A's retrospective path. B through the
+installed mount was 42-50 mm / 15-18 degrees. All 12 real carries were
+such spans: report delay, and in one burst reports dated 20-45 ms ahead.
+A Tracking A there reached 195.8 ms light age and report delays up to
+1,002 ms, the delivery timeout. Leads reached 196 ms.
+
+The 170 ms light-age bound keeps the one verified case where B helps,
+the hip coast in `tests/runtime/hip_coast.txt`. A was still Tracking at
+172 and 180 ms light age on the first two incident polls and coasted from
+the third. Against the raw sweep angles A's coast was off by 158 mrad and
+B by 3.7 mrad. Coasting > 50 ms alone would start B later and lose at
+least 6 of the 90 carries. The 1 s date bound is the existing delivery
+timeout. One earlier recording had a valid report 5 s ahead. No recording
+has a Tracking A dated between 196 ms ahead and 1 s, so that range is
+untested. Between 170 and 196 ms light age the chest A stayed accurate
+while the hip A did not.
 
 ### Evidence behind I6
 

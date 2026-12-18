@@ -639,7 +639,11 @@ TEST_F(PairTest, HostPollAloneAdvancesReturnAndQualification) {
 
 TEST_F(PairTest, TimingGateIncludesLeadEndpointAndExcludesBadDates) {
   Learn();
-  for (double lag : {-.002, .050, -.002001, .050001, std::numeric_limits<double>::quiet_NaN()}) {
+  // B still needs a date within the lead and freshness limits. A Tracking A
+  // hands over only for a non-finite date or one off by the 1 s delivery
+  // timeout. Its zero-lead fallback never publishes a future date.
+  for (double lag : {-.002, .050, -.002001, .050001, .999, -.999, 1., -1.,
+                     std::numeric_limits<double>::quiet_NaN()}) {
     for (bool primary : {false, true}) {
       auto filter = group;
       a.pose.hostTime = b.pose.hostTime = now + .01;
@@ -647,9 +651,55 @@ TEST_F(PairTest, TimingGateIncludesLeadEndpointAndExcludesBadDates) {
       auto p = filter.Present(a, b, now + .01, false).pose;
       ASSERT_TRUE(p.valid);
       const auto& state = filter.State();
-      const bool takeB = primary && (!std::isfinite(lag) || lag < -.002 || lag > .045);
-      EXPECT_EQ(state.secondary, takeB ? 1 : 0);
-      EXPECT_EQ(p.hostTime, takeB ? b.pose.hostTime : a.pose.hostTime);
+      const bool takeB = primary && (!std::isfinite(lag) || std::abs(lag) >= 1.);
+      EXPECT_EQ(state.secondary, takeB ? 1 : 0) << lag;
+      EXPECT_EQ(p.hostTime, takeB ? b.pose.hostTime : primary && lag < -.002 ? now + .01 : a.pose.hostTime) << lag;
+    }
+  }
+}
+
+TEST_F(PairTest, TrackingPrimaryKeepsCarryingThroughReportDelayAndEarlyDates) {
+  // On a recorded chest pair, in 2,051 of 2,071 chest outage crossings A was still Tracking. Its
+  // own pose, stopped at the 50 ms projection, beat every spare pose. All 12
+  // real chest carries were such spans, one with reports 20-45 ms ahead.
+  Learn();
+  for (bool hidden : {false, true}) {
+    for (double lag : {.051, .2, .5, .99, -.0021, -.045, -.196, -.99}) {
+      auto filter = group;
+      auto front = a, back = b;
+      for (int i = 1; i <= 30; ++i) {
+        const double host = now + .01 * i;
+        front.pose.hostTime = host - lag;
+        back.pose.hostTime = host;
+        front.pose.worldFromImu.position[0] = 1 + .001 * i;
+        back.pose.worldFromImu.position[0] = 1.18 + .001 * i;
+        const auto p = filter.Present(front, back, host, hidden).pose;
+        ASSERT_TRUE(p.valid);
+        ASSERT_EQ(filter.State().primary, 1) << lag << " " << i;
+        EXPECT_TRUE(filter.State().confirmed);
+        EXPECT_EQ(p.hostTime, std::min(front.pose.hostTime, host));
+        EXPECT_NEAR(Position(p).x(), 1 + .001 * i, 1e-9);
+        EXPECT_EQ(p.velocity, Tracker(kPrimary, 0).pose.velocity);
+      }
+    }
+  }
+}
+
+TEST_F(PairTest, CoastingPrimaryHandsOverAfterFiftyMilliseconds) {
+  // The filter reports Coasting after 250 ms without light, and while it
+  // holds a pose across a reset or a suspect reacquisition with any light
+  // age. Time every valid state other than Tracking the same way.
+  Learn();
+  for (auto state : {TrackingState::Coasting, TrackingState::Acquiring}) {
+    auto filter = group;
+    auto front = a, back = b;
+    front.pose.state = state;
+    front.pose.lightAge = .02;
+    for (int i = 1; i <= 8; ++i) {
+      const double host = now + .011 * i;
+      front.pose.hostTime = back.pose.hostTime = host;
+      filter.Present(front, back, host, false);
+      EXPECT_EQ(filter.State().secondary, i >= 6 ? 1 : 0) << i;
     }
   }
 }
@@ -751,7 +801,8 @@ TEST_F(PairTest, SampleAgeSweepSelectsOnlyAFreshBackup) {
         (primary ? a : b).pose.hostTime -= .001 * ms;
         filter.Present(a, b, host, false);
       }
-      EXPECT_EQ(filter.State().secondary, primary && ms > 45 ? 1 : 0) << ms;
+      // Report delay alone never moves a Tracking A to B.
+      EXPECT_EQ(filter.State().secondary, 0) << ms;
     }
   }
 }
@@ -996,7 +1047,7 @@ TEST_F(PairTest, LightAndTimeoutEndpoints) {
         back.pose.lightAge = other;
         front.pose.hostTime = back.pose.hostTime = now + .01;
         const auto result = filter.Present(front, back, now + .01, hidden);
-        EXPECT_EQ(filter.State().secondary, age > .050 && other <= .030 ? 1 : 0);
+        EXPECT_EQ(filter.State().secondary, age > .170 && other <= .030 ? 1 : 0);
         if (age <= .030) CheckPrimary(result, front);
       }
     }
@@ -1162,7 +1213,8 @@ TEST_F(PairTest, RealSpinWithGradualPeerError) {
         pose->angularVelocity[0] = kRad * (i <= 7 ? 8000 * u : 400);
         pose->worldFromImu.orientation = {std::cos(angle / 2), std::sin(angle / 2), 0, 0};
       }
-      front.pose.lightAge = .005 + (i <= 6 ? .01 * i : 0.);
+      // Cross the 170 ms end of the fade on the same polls as the old 50 ms trigger.
+      front.pose.lightAge = .005 + (i <= 6 ? .04 * i : 0.);
       // Keep B continuously tracked to exercise the in-carry conflict.
       back.pose.worldFromImu.position[0] = 1.18 + .020 * std::clamp(i - 7, 0, 4);
       const auto result = filter.Present(front, back, t, hidden);
@@ -1489,14 +1541,18 @@ TEST_F(PairTest, RigidMotionSurvivesTimingFaultsOnBothHosts) {
             u.pose.hostTime = host + ((trial % 2) ? -10. : 10.);
             if (trial % 3 == 0 && j == bad) u.connected = false;
           } else if (fault && j == bad) {
-            const double jump = (i % 5 == 0 ? 10. : .051 + 9.949 * unit());
+            // A Tracking A hands over only once its date is off by the 1 s
+            // delivery timeout. Shorter A date faults keep A; see
+            // TrackingPrimaryKeepsCarryingThroughReportDelayAndEarlyDates.
+            const double least = j == 0 ? 1. : 0.;
+            const double jump = std::max(least, i % 5 == 0 ? 10. : .051 + 9.949 * unit());
             switch ((trial + i / 5) % 6) {
               case 0: u.pose.hostTime = host + jump; break;
               case 1: u.pose.hostTime = host - jump; break;
               case 2: u.pose.hostTime = .01 * (i % 5); ++resets; break;
               case 3: u = motion.Sample(j != 0, t - jump, epoch, rng); break;
-              case 4: u.pose.hostTime = host + (i % 2 ? .049 : .051); break;
-              case 5: u.pose.hostTime = host + .0021; break;
+              case 4: u.pose.hostTime = host + least + (i % 2 ? .049 : .051); break;
+              case 5: u.pose.hostTime = host + least + .0021; break;
             }
           }
         }
@@ -1607,7 +1663,8 @@ TEST_F(PairTest, DarkButValidDriftAndRecovery) {
     if (i > 3) a.pose.worldFromImu.position[0] += .002;
     if (i == 26) a.pose.state = TrackingState::Coasting;
     Tick();
-    if (i >= 17) EXPECT_NEAR(Position(out.pose).x(), 1, 1e-6);
+    // B qualifies past 170 ms light age (i = 18). One 15 mm step closes A's drift.
+    if (i >= 19) EXPECT_NEAR(Position(out.pose).x(), 1, 1e-6);
   }
   EXPECT_TRUE(out.pose.valid);
   EXPECT_EQ(out.pose.result, TrackingResult::RunningOk);
@@ -1689,7 +1746,8 @@ TEST_F(PairTest, AlternatingCoversInBothDirections) {
       if (i >= 17) carrier.state = TrackingState::Coasting;
       carrier.worldFromImu.position[0] += .002;
       Tick();
-      EXPECT_EQ(peerShare(), firstIsA || i > 5 ? 1 : 0);
+      // A hands over past 170 ms light age. B hands back at once.
+      EXPECT_EQ(peerShare(), firstIsA || i > 17 ? 1 : 0);
       if (i >= 30) {
         EXPECT_EQ(peerShare(), 1);
         EXPECT_NEAR(Position(out.pose).x(), 1, 1e-8);
@@ -1880,7 +1938,7 @@ TEST_F(PairTest, AccelerationFollowsPhysicalCarrier) {
   Learn();
   a.pose.acceleration[0] = 1;
   b.pose.acceleration[0] = 5;
-  a.pose.lightAge = .08;
+  a.pose.lightAge = .2;
   Tick(10);
   ASSERT_EQ(group.State().secondary, 1);
   EXPECT_EQ(out.pose.acceleration[0], 5);
@@ -1958,7 +2016,8 @@ TEST_F(PairTest, AlignOlderAndRejectStale) {
   Tick(1, .04);
   EXPECT_EQ(Position(out.pose), Position(a.pose));
   a.pose.worldFromImu.position[0] = 6;
-  Tick(1, .051);
+  // Report delay alone keeps A. A date 1 s old is invalid.
+  Tick(1, 1.);
   EXPECT_EQ(group.State().primary, 0);
   EXPECT_LT(Position(out.pose).x(), 1.01);
   const auto before = out.pose;
