@@ -40,6 +40,24 @@ Q Rotation(const DevicePose& p) {
 }
 V Position(const DevicePose& p) { return V(p.worldFromImu.position.data()); }
 
+// A first learn needs both members to turn together by at least 10 degrees.
+// Turn the pair up to 15 degrees about the line through both IMUs,
+// which keeps both positions and the relative pose, and back at poll ==
+// polls. Past that the turn continues as a sine with period 2 * polls.
+void TurnTogether(DevicePose& a, DevicePose& b, int poll, int polls) {
+  const double angle = .2617993877991494 * std::sin(3.141592653589793 * poll / polls);
+  V axis = Position(b) - Position(a);
+  if (axis.norm() < 1e-9) axis = V::UnitX();
+  const Q turn(Eigen::AngleAxisd(angle, axis.normalized()));
+  for (auto* p : {&a, &b}) {
+    const Q q = turn * Rotation(*p);
+    p->worldFromImu.orientation = {q.w(), q.x(), q.y(), q.z()};
+  }
+}
+void TurnTogether(std::vector<DeviceUpdate>& frame, int poll, int polls) {
+  for (size_t i = 0; i + 1 < frame.size(); i += 2) TurnTogether(frame[i].pose, frame[i + 1].pose, poll, polls);
+}
+
 // The ungrouped path gives Device::Update the physical primary verbatim.
 // Compare every input it consumes, including the IMU-to-head transform.
 void CheckPrimary(const DeviceUpdate& out, const DeviceUpdate& physical) {
@@ -84,7 +102,15 @@ class PairTest : public testing::Test {
     }
   }
   void Learn() {
-    Tick(70);
+    const auto turnA = a.pose.worldFromImu.orientation, turnB = b.pose.worldFromImu.orientation;
+    for (int i = 1; i <= 70; ++i) {
+      a.pose.worldFromImu.orientation = turnA;
+      b.pose.worldFromImu.orientation = turnB;
+      TurnTogether(a.pose, b.pose, i, 70);
+      Tick();
+    }
+    a.pose.worldFromImu.orientation = turnA;
+    b.pose.worldFromImu.orientation = turnB;
     ASSERT_TRUE(group.State().learned);
     EXPECT_NEAR(group.State().offset, .18, 1e-9);
     EXPECT_EQ(group.State().primary, 1);
@@ -141,6 +167,8 @@ TEST_F(PairTest, RealMotionNotRejectedDuringReturnGlide) {
       b.pose.valid = i <= 70 || i > 76;
       a.pose.worldFromImu.position[0] = 1 + 1.5 * (t - 1.70);
       b.pose.worldFromImu.position[0] = a.pose.worldFromImu.position[0] + (i <= 76 ? .18 : .09);
+      a.pose.worldFromImu.orientation = b.pose.worldFromImu.orientation = {1, 0, 0, 0};
+      if (i <= 70) TurnTogether(a.pose, b.pose, i, 70);
       out = group.Present(a, b, t, hidesInvalid);
       if (i == 70) ASSERT_TRUE(group.State().learned);
       ASSERT_EQ(out.pose.valid, a.pose.valid);
@@ -701,6 +729,94 @@ TEST_F(PairTest, CoastingPrimaryHandsOverAfterFiftyMilliseconds) {
       filter.Present(front, back, host, false);
       EXPECT_EQ(filter.State().secondary, i >= 6 ? 1 : 0) << i;
     }
+  }
+}
+
+TEST_F(PairTest, LearnNeedsAPlausibleSeparationAndFirstCommonRotation) {
+  // In a recorded session a first learn accepted 176.9 cm after 0.5 s of a
+  // still relative pose. The real chest pair sits 35-44 cm apart and the
+  // session's largest relearn was 47.2 cm.
+  constexpr double degree = 3.141592653589793 / 180;
+  double clock = 10;
+  // Returns seconds from the run's start to the learn, or -1.
+  auto run = [&](runtime::TrackerGroup& g, double seconds, double separation, double rateA, double rateB,
+                 bool rigid) {
+    const double start = clock;
+    double learnedAt = -1;
+    for (; clock < start + seconds - 1e-9; clock += .01) {
+      auto first = Tracker(kPrimary, 0), second = Tracker(kSecond, separation);
+      const Q qa(Eigen::AngleAxisd(rateA * degree * (clock - start), V::UnitY()));
+      const Q qb(Eigen::AngleAxisd((rigid ? rateA : rateB) * degree * (clock - start), V::UnitY()));
+      first.pose.worldFromImu.orientation = {qa.w(), qa.x(), qa.y(), qa.z()};
+      second.pose.worldFromImu.orientation = {qb.w(), qb.x(), qb.y(), qb.z()};
+      if (rigid) {
+        const V arm = qa * V(separation, 0, 0);
+        second.pose.worldFromImu.position = {arm.x(), arm.y(), arm.z()};
+      }
+      first.pose.hostTime = second.pose.hostTime = clock;
+      g.Present(first, second, clock, true);
+      if (learnedAt < 0 && g.State().calibratedNow) learnedAt = clock - start;
+    }
+    return learnedAt;
+  };
+  {
+    // Desk pair, both still.
+    runtime::TrackerGroup g;
+    EXPECT_LT(run(g, 3, 1.769, 0, 0, false), 0);
+    EXPECT_FALSE(g.State().learned);
+  }
+  {
+    // A worn and turning 20 degrees/s, B on the desk.
+    runtime::TrackerGroup g;
+    EXPECT_LT(run(g, 3, 1.769, 20, 0, false), 0);
+  }
+  {
+    // A rigid but impossible separation, even turning together.
+    runtime::TrackerGroup g;
+    EXPECT_LT(run(g, 3, 1.769, 30, 30, true), 0);
+    runtime::TrackerGroup edge;
+    EXPECT_LT(run(edge, 3, .81, 30, 30, true), 0);
+    runtime::TrackerGroup inside;
+    EXPECT_GT(run(inside, 3, .79, 30, 30, true), 0);
+    EXPECT_NEAR(inside.State().offset, .79, 1e-9);
+  }
+  runtime::TrackerGroup body;
+  {
+    // Real 0.37 m pair standing still: no first learn without turning.
+    EXPECT_LT(run(body, 3, .37, 0, 0, false), 0);
+    EXPECT_FALSE(body.State().learned);
+    // The same still window learns once both have turned 10 degrees.
+    const double at = run(body, 1, .37, 30, 30, true);
+    EXPECT_NEAR(at, .34, .011);
+    EXPECT_NEAR(body.State().offset, .37, 1e-9);
+  }
+  {
+    // Turning together from the start: the usual 0.5 s window.
+    runtime::TrackerGroup g;
+    EXPECT_NEAR(run(g, 1, .37, 30, 30, true), .5, .011);
+    EXPECT_NEAR(g.State().offset, .37, 1e-9);
+  }
+  {
+    // A relearn after a geometry change needs no rotation.
+    auto g = body;
+    g.InvalidateCalibration();
+    EXPECT_NEAR(run(g, 1, .37, 0, 0, false), .5, .011);
+    EXPECT_TRUE(g.State().learned);
+    // Every learn keeps the separation bound, even turning.
+    g.InvalidateCalibration();
+    EXPECT_LT(run(g, 3, .9, 30, 30, true), 0);
+    EXPECT_FALSE(g.State().learned);
+  }
+  {
+    // An explicit relearn keeps the old estimate against an impossible one.
+    auto g = body;
+    g.Relearn();
+    EXPECT_LT(run(g, 3, .9, 0, 0, false), 0);
+    EXPECT_TRUE(g.State().learned && g.State().relearning);
+    EXPECT_NEAR(g.State().offset, .37, 1e-9);
+    // A still relearn of the real mount completes.
+    EXPECT_NEAR(run(g, 1, .37, 0, 0, false), .5, .011);
+    EXPECT_FALSE(g.State().relearning);
   }
 }
 
@@ -1819,8 +1935,8 @@ TEST_F(PairTest, IndependentClocksAndJitterBridgeShortOpticalGaps) {
   // grids and intermittent missed sweeps give different ages and packet lag.
   int bridged = 0, i = 0;
   double longest = 0;
-  auto run = [&](double duration, bool cover) {
-    const double until = now + duration;
+  auto run = [&](double duration, bool cover, bool turn = false) {
+    const double start = now, until = now + duration;
     while (now < until) {
       now += .005 + .001 * ((i++ * 13) % 7);
       auto sample = [&](DevicePose& p, double x, double period, double phase, double lightPeriod) {
@@ -1831,6 +1947,8 @@ TEST_F(PairTest, IndependentClocksAndJitterBridgeShortOpticalGaps) {
       };
       sample(a.pose, 1, .003999, 0, .045);
       sample(b.pose, 1.18, .004003, .0013, .041);
+      a.pose.worldFromImu.orientation = b.pose.worldFromImu.orientation = {1, 0, 0, 0};
+      if (turn) TurnTogether(a.pose, b.pose, int((now - start) * 1000), int(duration * 1000));
       if (cover) {
         a.pose.lightAge = .30;
       } else {
@@ -1845,7 +1963,7 @@ TEST_F(PairTest, IndependentClocksAndJitterBridgeShortOpticalGaps) {
       EXPECT_NEAR(Position(out.pose).x(), 1 + .25 * out.pose.hostTime, 1e-8);
     }
   };
-  run(.7, false);
+  run(.7, false, true);
   ASSERT_TRUE(group.State().learned);
   EXPECT_NEAR(group.State().offset, .18, 1e-8);
   run(.2, true);
@@ -1889,6 +2007,8 @@ TEST_F(PairTest, CalibrationRejectsSpikesAndAveragesNoise) {
   a.pose.worldFromImu.position[0] = 1;
   for (int i = 0; i < 60; ++i) {
     b.pose.worldFromImu.position[0] = i % 2 ? 1.175 : 1.185;
+    a.pose.worldFromImu.orientation = b.pose.worldFromImu.orientation = {1, 0, 0, 0};
+    TurnTogether(a.pose, b.pose, i, 60);
     Tick();
   }
   EXPECT_TRUE(group.State().learned);
@@ -1962,9 +2082,12 @@ TEST_F(PairTest, LateJoinAndInterruptedLearning) {
   b.pose.state = TrackingState::Coasting;
   Tick(60);
   b.pose.state = TrackingState::Tracking;
-  Tick(40);
-  EXPECT_FALSE(group.State().learned);
-  Tick(12);
+  for (int i = 1; i <= 52; ++i) {
+    TurnTogether(a.pose, b.pose, i, 52);
+    Tick();
+    a.pose.worldFromImu.orientation = b.pose.worldFromImu.orientation = {1, 0, 0, 0};
+    if (i == 40) EXPECT_FALSE(group.State().learned);
+  }
   EXPECT_TRUE(group.State().learned);
   EXPECT_LT(group.State().secondary, .15);
 }
@@ -2134,6 +2257,7 @@ TEST_F(GroupSettings, ModeSwitchGlidesFromTheActualPublication) {
       auto& a = frame[0].pose;
       auto& b = frame[1].pose;
       a.hostTime = b.hostTime = t;
+      if (i <= 70) TurnTogether(frame, i, 70);
       if (i >= 500) {
         if (!firstFresh && i > 500) b.worldFromImu.orientation = {std::cos(.3), std::sin(.3), 0, 0};
         if (!firstFresh || i < 520) {
@@ -2183,6 +2307,8 @@ TEST_F(GroupSettings, LateStationDriftAndBetweenSnapshots) {
       auto& a = frame[0].pose;
       auto& b = frame[1].pose;
       a.hostTime = b.hostTime = t;
+      // Learning waits for ready stations. Turn until the sine ends at 400.
+      if (i <= 400) TurnTogether(frame, i, 50);
       a.primaryBase = 1;
       b.primaryBase = 2;
       if (!between && i >= 416) {
@@ -2235,6 +2361,7 @@ TEST_F(GroupSettings, SecondaryLossDiscardsConfirmationEvenBetweenPairedPolls) {
       auto& a = frame[0].pose;
       auto& b = frame[1].pose;
       a.hostTime = b.hostTime = t;
+      if (i <= 170) TurnTogether(frame, i - 100, 70);
       a.primaryBase = 1;
       b.primaryBase = 2;
       a.coverage = {{1, 1, 5}};
@@ -2279,6 +2406,7 @@ TEST_F(GroupSettings, DetailedShadowReportsMountAndLightOnEveryPoll) {
       u.pose.positionVariance = 1e-6;
       u.acceptedLight = {{1, uint64_t(i / 4)}};
     }
+    if (i <= 300) TurnTogether(frame, i, 300);
     auto original = frame[0];
     std::vector<Json> rows;
     groups.Publish(frame, t, [&](const Json& r) { rows.push_back(r); }, true, true, true);
@@ -2371,6 +2499,9 @@ TEST_F(GroupSettings, I6RandomCorrectionsJoinsAndDriftStayWithinTruthBounds) {
       if (i >= join && i < join + 50) b.coverage = {{3, 1, 5}, {2, 1, 5}};
       const double angle = turn * fraction / 2;
       b.worldFromImu.orientation = {std::cos(angle), std::sin(angle), 0, 0};
+      // Learning waits for ready stations. Turn until the sine ends at 400.
+      if (i <= 400) TurnTogether(frame, i, 50);
+      const Q truthTurn = Rotation(a);
       // Without an event inject a sensor-only correction visible to both
       // fresh members. An unobserved change must have a revision edge.
       if (event && corrected) {
@@ -2394,7 +2525,7 @@ TEST_F(GroupSettings, I6RandomCorrectionsJoinsAndDriftStayWithinTruthBounds) {
       }
       ASSERT_TRUE(a.valid);
       ASSERT_LE((Position(a) - V(truth, 0, 0)).norm(), .03000001) << trial << " poll " << i;
-      ASSERT_LE(Rotation(a).angularDistance(Q::Identity()), 5 * kRad + 1e-9) << trial << " poll " << i;
+      ASSERT_LE(Rotation(a).angularDistance(truthTurn), 5 * kRad + 1e-9) << trial << " poll " << i;
     }
   }
   RecordProperty("sequences", 4096);
@@ -2417,6 +2548,8 @@ TEST_F(GroupSettings, CorrectedStationRevokesOffsetUntilFreshPairsConfirmIt) {
     if (i == 400) room.bases[1].worldFromBase.position[0] = -.120;
     if (i % 25 == 0) groups.UpdateRoom(room, Eigen::Isometry3d::Identity(), t, 0, true);
     std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), Tracker(kSecond, i < 400 ? 1.393 : 1.273)};
+    // Learning waits for ready stations. Turn until the sine ends at 400.
+    if (i <= 400) TurnTogether(frame, i, 50);
     frame[0].pose.primaryBase = 1;
     frame[1].pose.primaryBase = 2;
     frame[0].pose.hostTime = frame[1].pose.hostTime = t;
@@ -2471,6 +2604,8 @@ TEST_F(GroupSettings, LearnedGeometryUsesBothMembersCoverageAndSurvivesRigidChan
       if (i % 25 == 0)
         groups.UpdateRoom(room, raw, t, i == 400 && change == Reset, i != 400 || change != TrimLoss);
       std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), Tracker(kSecond, 1.273)};
+      // Learning waits for ready stations. Turn until the sine ends at 400.
+      if (i <= 400) TurnTogether(frame, i, 50);
       frame[0].pose.primaryBase = 1;
       frame[1].pose.primaryBase = change == Single ? 1 : 2;
       if (i < 380 && change != Single) frame[1].pose.coverage.push_back({3, 1, 5});
@@ -2587,8 +2722,9 @@ TEST_F(GroupSettings, AttachedDeliveryStallKeepsCandidateAndShadowStaysPhysical)
       auto row = Row();
       row["mode"] = fused ? "fused" : "shadow";
       pair.Configure({{"trackerGroups", {row}}});
-      auto poll = [&](double now, double date, bool attached = true, bool valid = true) {
+      auto poll = [&](double now, double date, bool attached = true, bool valid = true, int turn = 0) {
         std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), Tracker(kSecond, 1.18)};
+        TurnTogether(frame, turn, 70);
         frame[0].pose.hostTime = date;
         frame[0].pose.valid = valid;
         frame[0].pose.velocity[0] = .1;
@@ -2618,7 +2754,7 @@ TEST_F(GroupSettings, AttachedDeliveryStallKeepsCandidateAndShadowStaysPhysical)
         return frame[0];
       };
       if (learned)
-        for (int i = 70; i > 0; --i) poll(last - .01 * i, last - .01 * i);
+        for (int i = 70; i > 0; --i) poll(last - .01 * i, last - .01 * i, true, true, 70 - i);
       poll(last, last);
       EXPECT_TRUE(poll(155052.949749, last).pose.valid);
       poll(155052.9601895, last);
@@ -2638,14 +2774,15 @@ TEST_F(GroupSettings, CapIsLoggedOnceAndNeverSnapsTheDisplay) {
     if (level == LogLevel::Warn && message.find("primary return timed out") != std::string::npos) ++caps;
   });
   pair.Configure({{"trackerGroups", {Row()}}});
-  auto poll = [&](double t, double x, bool valid = true) {
+  auto poll = [&](double t, double x, bool valid = true, int turn = 0) {
     std::vector<DeviceUpdate> inputs{Tracker(kPrimary, x), Tracker(kSecond, 1.18)};
+    TurnTogether(inputs, turn, 70);
     inputs[0].pose.valid = valid;
     inputs[0].pose.hostTime = inputs[1].pose.hostTime = t;
     pair.Publish(inputs, t);
     return Position(inputs[0].pose).x();
   };
-  for (int i = 0; i < 70; ++i) poll(1 + .01 * i, 1);
+  for (int i = 0; i < 70; ++i) poll(1 + .01 * i, 1, true, i);
   poll(1.7, 1, false);
   for (double t : {1.71, 2.71, 4.701, 4.701, 4.700}) EXPECT_NEAR(poll(t, 1.02), 1, 1e-9);
   EXPECT_EQ(caps, 0);
@@ -2665,15 +2802,16 @@ TEST_F(GroupSettings, CapReleasesAtThreeSecondsWhenPrimaryIsNotFresh) {
     if (level == LogLevel::Warn && message.find("primary return timed out") != std::string::npos) ++caps;
   });
   pair.Configure({{"trackerGroups", {Row()}}});
-  auto poll = [&](double t, double x, bool valid = true, double age = .005) {
+  auto poll = [&](double t, double x, bool valid = true, double age = .005, int turn = 0) {
     std::vector<DeviceUpdate> inputs{Tracker(kPrimary, x), Tracker(kSecond, 1.18)};
+    TurnTogether(inputs, turn, 70);
     inputs[0].pose.lightAge = age;
     inputs[0].pose.valid = valid;
     inputs[0].pose.hostTime = inputs[1].pose.hostTime = t;
     pair.Publish(inputs, t);
     return Position(inputs[0].pose).x();
   };
-  for (int i = 0; i < 70; ++i) poll(1 + .01 * i, 1);
+  for (int i = 0; i < 70; ++i) poll(1 + .01 * i, 1, true, .005, i);
   const auto learned = pair;
   for (double age : {0., .031, .040, .050}) {
     SCOPED_TRACE(age);
@@ -2794,6 +2932,7 @@ TEST_F(GroupSettings, LiveTogglePreservesSourcesAndSettings) {
     groups.Configure(settings);
     raw = physical;
     raw[0].pose.hostTime = raw[1].pose.hostTime = 2 + i * .01;
+    TurnTogether(raw, i, 80);
     groups.Publish(raw, 2 + i * .01, [&](const Json& u) {
       if (u.at("source") == kSecond && u.at("valid").get<bool>() && u.at("connected").get<bool>()) ++recorded;
     });
@@ -2858,15 +2997,16 @@ TEST_F(GroupSettings, PeerClockCannotRepublishFreshPrimaryOrChest) {
   groups.Configure({{"trackerGroups", {Row(), chest}}});
   std::vector<DeviceUpdate> physical = {Tracker(kPrimary, 1), Tracker(kSecond, 1.18),
                                         Tracker("example-upper-front", 2), Tracker("example-upper-back", 2.12)};
-  auto tick = [&](double now) {
+  auto tick = [&](double now, int turn = 0) {
     auto frame = physical;
+    TurnTogether(frame, turn, 80);
     groups.Publish(frame, now);
     EXPECT_FALSE(frame[1].connected);
     EXPECT_FALSE(frame[3].connected);
   };
   for (int i = 0; i < 80; ++i) {
     for (auto& u : physical) u.pose.hostTime = 1 + i * .01;
-    tick(1 + i * .01);
+    tick(1 + i * .01, i);
   }
   tick(1.79);
   EXPECT_FALSE(groups.Changed(kPrimary));
@@ -2892,6 +3032,7 @@ TEST_F(GroupSettings, ReloadKeepsLearnedPairAcrossPartialWriteAndReadFailure) {
   for (int i = 0; i < 70; ++i) {
     auto frame = std::vector<DeviceUpdate>{Tracker(kPrimary, 1), Tracker(kSecond, 1.18)};
     frame[0].pose.hostTime = frame[1].pose.hostTime = 1 + .01 * i;
+    TurnTogether(frame, i, 70);
     groups.Publish(frame, 1 + .01 * i);
   }
   ASSERT_TRUE(groups.Hidden(info));
@@ -3030,6 +3171,7 @@ TEST_F(GroupSettings, NeverAttachedPrimaryReservesSecondUntilFirstTrackingPose) 
   for (int i = 0; i < 70; ++i) {
     std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), second};
     frame[0].pose.hostTime = frame[1].pose.hostTime = 2 + .01 * i;
+    TurnTogether(frame, i, 70);
     pair.Publish(frame, 2 + .01 * i);
     EXPECT_TRUE(frame[0].pose.valid);
     EXPECT_FALSE(frame[1].connected);
@@ -3069,6 +3211,7 @@ TEST_F(GroupSettings, IncompleteRoomRequiresOnlyTheStationsUsedByThisPair) {
         frame[1].pose.primaryBase = 2;
         if (useThird) frame[1].pose.coverage.push_back({3, 1, 5});
         frame[0].pose.hostTime = frame[1].pose.hostTime = now + .01 * i;
+        TurnTogether(frame, 25 * step + i, 50);
         groups.Publish(frame, now + .01 * i, {}, settled);
         ASSERT_TRUE(frame[0].pose.valid);
       }
@@ -3109,6 +3252,7 @@ TEST_F(GroupSettings, FinishedHostTrimAllowsStablePairWithoutOriginSamples) {
         u.pose.primaryBase = 1;
         u.pose.hostTime = now + .01 * i;
       }
+      TurnTogether(frame, 25 * n + i, 50);
       groups.Publish(frame, frame[0].pose.hostTime, {}, false);
     }
     EXPECT_EQ(groups.Status()[0]["stationsReady"], n >= 28);
@@ -3119,8 +3263,9 @@ TEST_F(GroupSettings, FinishedHostTrimAllowsStablePairWithoutOriginSamples) {
 TEST_F(GroupSettings, UnsettledRoomPausesLearningButKeepsTracking) {
   groups.Configure({{"trackerGroups", {Row()}}});
   double t = 1;
-  auto tick = [&](bool settled, double x) {
+  auto tick = [&](bool settled, double x, int turn = 0) {
     std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), Tracker(kSecond, x)};
+    TurnTogether(frame, turn, 60);
     t += .01;
     frame[0].pose.hostTime = frame[1].pose.hostTime = t;
     groups.Publish(frame, t, {}, settled);
@@ -3128,7 +3273,7 @@ TEST_F(GroupSettings, UnsettledRoomPausesLearningButKeepsTracking) {
   };
   for (int i = 0; i < 100; ++i) tick(false, 1.25);
   EXPECT_FALSE(groups.Status()[0]["learned"].get<bool>());
-  for (int i = 0; i < 60; ++i) tick(true, 1.18);
+  for (int i = 0; i < 60; ++i) tick(true, 1.18, i);
   EXPECT_TRUE(groups.Status()[0]["learned"].get<bool>());
   groups.Relearn(kPrimary);
   for (int i = 0; i < 250; ++i) tick(false, 1.25);
@@ -3141,6 +3286,7 @@ TEST_F(GroupSettings, CleanupClearsConfigAndCalibration) {
   for (int i = 0; i < 70; ++i) {
     std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), Tracker(kSecond, 1.18)};
     frame[0].pose.hostTime = frame[1].pose.hostTime = 1 + .01 * i;
+    TurnTogether(frame, i, 70);
     groups.Publish(frame, 1 + .01 * i);
   }
   EXPECT_TRUE(groups.Status()[0]["learned"].get<bool>());
@@ -3182,11 +3328,13 @@ class HipAndChest : public GroupSettings {
     info.serial = serial;
     return groups.Hidden(info);
   }
-  void Tick(int n = 1) {
-    while (n--) {
+  // A first learn turns each pair together and ends where it began.
+  void Tick(int n = 1, bool turn = false) {
+    for (int i = 1; i <= n; ++i) {
       now += .01;
       frame = sources;
       for (auto& u : frame) u.pose.hostTime = now;
+      if (turn) TurnTogether(frame, i, n);
       groups.Publish(frame, now);
     }
   }
@@ -3196,7 +3344,7 @@ TEST_F(HipAndChest, SwitchWithOfflinePrimaryKeepsDeviceSetAndCalibration) {
   hip["mode"] = "shadow";
   Json settings = {{"trackerGroups", {hip, chest}}};
   groups.Configure(settings);
-  Tick(70);
+  Tick(70, true);
   sources[0].connected = sources[0].pose.valid = false;
   for (auto mode : {"shadow", "fused", "shadow"}) {
     auto next = hip;
@@ -3243,7 +3391,7 @@ TEST_F(HipAndChest, ShadowFailureIsLatchedPerPairAndSourcesContinue) {
   for (bool injectException : {false, true}) {
     groups.Clear();
     groups.Configure({{"trackerGroups", {hip, chest}}});
-    Tick(70);
+    Tick(70, true);
     const auto before = warnings;
     int physical = 0, other = 0, attempts = 0;
     for (int i = 0; i < 4; ++i) {
@@ -3275,7 +3423,7 @@ TEST_F(HipAndChest, ShadowFailureIsLatchedPerPairAndSourcesContinue) {
 }
 
 TEST_F(HipAndChest, PublishedReturnLimitsCorrectionEvenWhenReportsArriveInBursts) {
-  Tick(70);
+  Tick(70, true);
   sources[2].pose.valid = sources[3].pose.valid = false;
   Tick(112);
   sources[2].pose.valid = sources[3].pose.valid = true;
@@ -3316,7 +3464,7 @@ TEST_F(HipAndChest, PublishedReturnLimitsCorrectionEvenWhenReportsArriveInBursts
 }
 
 TEST_F(HipAndChest, OnlyLongHiddenLossWithTwoFreshAgreeingReturnsCanReanchor) {
-  Tick(70);
+  Tick(70, true);
   const auto learned = groups;
   for (int mode = 0; mode < 5; ++mode) {
     groups = learned;
@@ -3343,12 +3491,12 @@ TEST_F(HipAndChest, LearnSeparatelyAndRecordAllPhysicalSources) {
   EXPECT_TRUE(Hidden(kSecond));
   EXPECT_TRUE(Hidden(kBack));
   sources[3].pose.valid = false;
-  Tick(70);
+  Tick(70, true);
   ASSERT_TRUE(groups.Status()[0]["learned"].get<bool>());
   EXPECT_FALSE(groups.Status()[1]["learned"].get<bool>());
   sources[3].pose.valid = true;
   sources[3].batteryPercent = 61;
-  Tick(70);
+  Tick(70, true);
   now += .02;
   frame = sources;
   for (auto& u : frame) u.pose.hostTime = now;
@@ -3382,7 +3530,7 @@ TEST_F(HipAndChest, LearnSeparatelyAndRecordAllPhysicalSources) {
 }
 
 TEST_F(HipAndChest, ChestConflictLossAndInvalidSettingsLeaveHipRunning) {
-  Tick(70);
+  Tick(70, true);
   sources[3].pose.worldFromImu.position[0] += .05;
   Tick();
   EXPECT_TRUE(groups.Status()[1]["conflict"].get<bool>());
@@ -3418,7 +3566,7 @@ TEST_F(HipAndChest, ChestConflictLossAndInvalidSettingsLeaveHipRunning) {
 }
 
 TEST_F(HipAndChest, SharedSerialOnReloadExposesBothPairsAndNamesTheConflict) {
-  Tick(70);
+  Tick(70, true);
   chest["serials"][0] = kSecond;
   for (bool enabled : {true, false}) {
     chest["enabled"] = enabled;
@@ -3440,7 +3588,7 @@ TEST_F(HipAndChest, SharedSerialOnReloadExposesBothPairsAndNamesTheConflict) {
 TEST_F(HipAndChest, EditToggleAndRemoveHipWhileChestSuppliesTheFrontPose) {
   Json settings = {{"trackerGroups", {chest}}, {"mixedLight", true}};
   groups.Configure(settings);
-  Tick(70);
+  Tick(70, true);
   sources[2].connected = false;
   std::string error;
   auto edit = [&](const Json& before, const Json& after) {
@@ -3455,7 +3603,7 @@ TEST_F(HipAndChest, EditToggleAndRemoveHipWhileChestSuppliesTheFrontPose) {
     EXPECT_NEAR(Position(frame[2].pose).x(), 2, 1e-9);
   };
   edit(nullptr, hip);
-  Tick(70);
+  Tick(70, true);
   EXPECT_TRUE(groups.Relearn(kPrimary));
   Json off = hip;
   off["enabled"] = false;
@@ -3478,12 +3626,12 @@ TEST_F(HipAndChest, ChestTwistNeedsExplicitRelearnWithoutInterruptingHip) {
   };
   for (int i = 0; i < 4; ++i) {
     twist(i % 2 ? .055 : 0);  // alternating 3.15 degrees breaks the stable window
-    Tick(30);
+    Tick(30, true);
   }
   EXPECT_FALSE(groups.Status()[1]["learned"].get<bool>());
   EXPECT_TRUE(groups.Status()[0]["learned"].get<bool>());
   twist(0);
-  Tick(60);
+  Tick(60, true);
   ASSERT_TRUE(groups.Status()[1]["learned"].get<bool>());
   sources[0].pose.valid = false;
   twist(.11);  // persistent 6.3 degrees, no change in spacing

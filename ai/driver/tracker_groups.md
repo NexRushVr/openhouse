@@ -36,7 +36,9 @@ can carry, use H to close any remaining display error.
 - U means no learned pair offset. Either U blocks B, including when A
   is dark. Use A if valid, L otherwise. Learn only on settled fresh pairs.
   Explicit relearn retains the old estimate, subject to I6. A large change
-  needs 2 s of stable evidence.
+  needs 2 s of stable evidence. Never learn a separation over 0.8 m. With
+  no earlier estimate, both members must also turn at least 10 degrees
+  inside the stable window. Relearns need no turn.
 - A forwards the entire primary. Log disputes over 30 mm or 5 degrees.
   P is the valid A fallback with prediction limited to 50 ms. A coasting
   A waits 50 ms in C before D. The wait applies to entering failover.
@@ -144,6 +146,14 @@ timeout. One earlier recording had a valid report 5 s ahead. No recording
 has a Tracking A dated between 196 ms ahead and 1 s, so that range is
 untested. Between 170 and 196 ms light age the chest A stayed accurate
 while the hip A did not.
+
+### Evidence behind the learn plausibility gate
+
+In a recorded session a still pair learned 176.9 cm after 0.5 s while the
+spare was not on the same body. The chest pair measured 352-443 mm
+apart and the session's largest relearn was 47.2 cm. Requiring a turn
+on every relearn cut the chest's learned time from 90.5% to 69.8%, so
+only the first learn needs one.
 
 ### Evidence behind I6
 

@@ -14,6 +14,9 @@ constexpr double kFresh = .030, kStale = .050, kFadeEnd = .100, kBeyondFade = .1
 constexpr double kAgreement = .060, kReturnCap = 3.;
 constexpr double kCorrectionStep = .010, kLead = .002;
 constexpr double kGateMetres = .03, kGateDegrees = 5;
+// No body mount separates two trackers this far (the largest
+// session relearn was 47.2 cm), and a first learn needs common rotation.
+constexpr double kMaxSeparation = .8, kFirstLearnDegrees = 10;
 constexpr double kDegrees = 57.29577951308232;
 
 V Vector(const Vec& a) { return {a[0], a[1], a[2]}; }
@@ -151,19 +154,30 @@ void TrackerGroup::InvalidateCalibration() {
 // Accumulate relative poses only while the entire run stays close to its
 // first observation. A spike cannot become the offset or move a running
 // threshold. Weight the mean by the host time between polls.
-void TrackerGroup::Observe(const Pose& relative, double now, double dt) {
+void TrackerGroup::Observe(const Pose& relative, const Pose& a, const Pose& b, double now, double dt) {
   if (stableSince_ < 0 || !Near(relative, anchor_, .015, 2.5)) {
     anchor_ = candidate_ = relative;
+    turnFromA_ = a;
+    turnFromB_ = b;
+    turnA_ = turnB_ = 0;
     stableSince_ = now;
     observations_ = 1;
     return;
   }
   if (dt <= 0) return;
   ++observations_;
+  turnA_ = std::max(turnA_, Rotation(a).angularDistance(Rotation(turnFromA_)) * kDegrees);
+  turnB_ = std::max(turnB_, Rotation(b).angularDistance(Rotation(turnFromB_)) * kDegrees);
   const double duration = now - stableSince_;
   candidate_ = Blend(candidate_, relative, dt / (duration + .01));
   const bool large = (state_.learned || reconfirming_) && !Near(candidate_, secondaryFromPrimary_);
   if (duration < (large ? 2. : .5) || observations_ < 12) return;
+  // Two still trackers, or one on a desk beside a still wearer, hold any
+  // relative pose. Never accept an impossible separation. Without an
+  // earlier estimate, also require both members to turn together.
+  if (Vector(candidate_.position).norm() > kMaxSeparation) return;
+  const bool first = !state_.learned && !reconfirming_;
+  if (first && std::min(turnA_, turnB_) < kFirstLearnDegrees) return;
   secondaryFromPrimary_ = candidate_;
   state_.shifted = state_.learned || reconfirming_;
   reconfirming_ = false;
@@ -233,7 +247,7 @@ DeviceUpdate TrackerGroup::Present(const DeviceUpdate& primary, const DeviceUpda
   const auto relative = [&] { return Relative(s.worldFromImu, Predict(p, a.lag - b.lag)); };
   if (settled && fresh) {
     if (freshSince_ < 0) freshSince_ = now;
-    if (!st.learned || st.relearning) Observe(relative(), now, dt);
+    if (!st.learned || st.relearning) Observe(relative(), Predict(p, a.lag - b.lag), s.worldFromImu, now, dt);
   }
   if (fresh && p.hostTime > dateA_ && s.hostTime > dateB_) {
     dateA_ = p.hostTime;
