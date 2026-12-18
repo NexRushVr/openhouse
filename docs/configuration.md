@@ -138,7 +138,7 @@ The following behavior applies to the Fused output and to the separate
 Shadow calculation. Only the primary supplies a pose until both trackers have at least half
 a second of stable relative poses in good light. The first learn also
 needs both trackers to turn together by at least 10 degrees in that
-window: turn your upper body slowly, keeping it stiff. A relearn needs no
+window: slowly turn your whole body (a chest pair can also turn just the upper body). A relearn needs no
 turn. A separation over 80 cm is never learned. If another station keeps
 the whole room from settling, learning can proceed once the level settles
 and the pair's own stations are stable for three seconds. A completed level
