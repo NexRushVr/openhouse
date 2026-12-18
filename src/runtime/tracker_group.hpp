@@ -73,7 +73,11 @@ class TrackerGroup {
   Pose anchor_, candidate_;
   double stableSince_ = -1;
   unsigned observations_ = 0;
-  void Observe(const Pose& relative, double now, double dt);
+  // Both members' world orientations when the stable window began, and how
+  // far each has turned from it since.
+  Pose turnFromA_, turnFromB_;
+  double turnA_ = 0, turnB_ = 0;
+  void Observe(const Pose& relative, const Pose& a, const Pose& b, double now, double dt);
 };
 
 }  // namespace lh::runtime
