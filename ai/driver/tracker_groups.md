@@ -14,7 +14,7 @@ can carry, use H to close any remaining display error.
 | F steady fresh | A | A | A | A | A | A |
 | C stale | P* | P | P | P | P* | P |
 | D beyond fade | B | P | P | P | B | P |
-| X invalid | B | L | L | L | B | L |
+| X invalid | B | L† | L† | L† | B | L† |
 | R first fresh without B carrying | H | H | H | H | H | A |
 | U unlearned | A | A | A | A | A | A |
 | T primary returning after B carried | K | H | H | H | H | A |
@@ -31,6 +31,9 @@ can carry, use H to close any remaining display error.
   invalid or non-finite reports, and a date at least 1 s from the poll,
   the delivery timeout that every stall reaches. A finite future A in C
   gives the zero-lead fallback. It cannot train.
+- † A valid A dated at least 1 s from the poll is X only for starting
+  B. Without a qualified B it reads P, not L: the group publishes that
+  valid A, stopped.
 - \* B keeps carrying through C once it carries (below). C never starts
   a failover.
 - U means no learned pair offset. Either U blocks B, including when A
@@ -135,6 +138,19 @@ installed mount was 42-50 mm / 15-18 degrees. All 12 real carries were
 such spans: report delay, and in one burst reports dated 20-45 ms ahead.
 A Tracking A there reached 195.8 ms light age and report delays up to
 1,002 ms, the delivery timeout. Leads reached 196 ms.
+
+The 0.39 mm p50 hides a tail of report delay on a Tracking A. The chest
+had 5 events over 200 ms and 2 over 500 ms, the hip 6 and 2. Every event
+over 500 ms ran to about the 1 s timeout: an IMU stall of 1.187 s on the
+chest (37 mm / 22.7 degrees at resume), a spurious primary-offline stall
+on the hip (25 mm) and both shutdowns. Of the 7 events from 200 to 500 ms
+(longest 345 ms), 6 resumed within 12 mm / 2.4 degrees. One hip event
+stepped 72 mm. The truth path is interpolated across missing samples, so
+errors near 1 s are approximate. Accepted: through such a stall A freezes
+and steps on resume even with a fresh confirmed B, exactly as the primary
+alone would. This is bounded by the 1 s timeout, after which B may carry,
+and is never worse than the primary alone
+(`PrimaryDateFaultsBelowTheTimeoutAreNeverWorseThanPrimaryAlone`).
 
 The 170 ms light-age bound keeps the one verified case where B helps,
 the hip coast in `tests/runtime/hip_coast.txt`. A was still Tracking at

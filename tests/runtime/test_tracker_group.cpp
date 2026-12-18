@@ -921,6 +921,29 @@ TEST_F(PairTest, SampleAgeSweepSelectsOnlyAFreshBackup) {
       EXPECT_EQ(filter.State().secondary, 0) << ms;
     }
   }
+  // In an actual A outage (invalid, beyond the fade, or dated 1 s off) B
+  // carries only while its own light age plus report delay is <=30 ms.
+  // A stale B is refused. B's light age is 5 ms, so 25 ms of delay sits on
+  // the limit and is skipped.
+  for (bool hidden : {false, true}) {
+    for (int outage = 0; outage < 3; ++outage) {
+      for (int ms = 0; ms <= 100; ++ms) {
+        if (ms == 25) continue;
+        auto filter = group;
+        auto front = a, back = b;
+        for (int i = 1; i <= 20; ++i) {
+          const double host = now + .01 * i;
+          front.pose.hostTime = back.pose.hostTime = host;
+          back.pose.hostTime -= .001 * ms;
+          if (outage == 0) front.pose.valid = false;
+          if (outage == 1) front.pose.lightAge = .171;
+          if (outage == 2) front.pose.hostTime -= 1.01;
+          filter.Present(front, back, host, hidden);
+        }
+        EXPECT_EQ(filter.State().secondary, ms < 25 ? 1 : 0) << hidden << " " << outage << " " << ms;
+      }
+    }
+  }
 }
 
 TEST_F(PairTest, FirstUnpairedStepCannotTakeOverOnAnUnexplainedJump) {
@@ -3680,6 +3703,153 @@ TEST_F(HipAndChest, FrontBackAndSideMountsFollowBendsAndArches) {
     EXPECT_EQ(groups.Status()[1]["carrier"], "second");
     EXPECT_NEAR(groups.Status()[1]["offset"].get<double>(), arm.norm(), 1e-8);
     EXPECT_EQ(groups.Status()[0]["carrier"], "primary");
+  }
+}
+
+TEST_F(PairTest, PrimaryDateFaultsBelowTheTimeoutAreNeverWorseThanPrimaryAlone) {
+  // Accepted: since the failover trigger change a Tracking A whose reports stall or are
+  // dated ahead by less than the 1 s delivery timeout keeps carrying, so a
+  // moving A can freeze and then step on resume even with a fresh confirmed
+  // B. Fused must never be worse than the same A with B invalid. This
+  // replaces the 51 ms-1 s A date faults RigidMotionSurvivesTimingFaultsOn-
+  // BothHosts carried before the failover trigger change.
+  Learn();
+  constexpr double speed = 1;
+  struct Result {
+    std::vector<double> error;
+    std::vector<bool> valid;
+    double maxStep = 0;
+  };
+  // stall: A's last report keeps its date and position. Otherwise A reports
+  // its current position dated `fault` seconds ahead of the poll.
+  auto run = [&](bool hidden, bool stall, double fault, bool withB) {
+    Result r;
+    auto filter = group;
+    auto front = a, back = b;
+    front.pose.velocity = back.pose.velocity = {speed, 0, 0};
+    back.pose.valid = withB;
+    const int faultPolls = int(std::round(fault * 100));
+    double t = now, lastShown = 0;
+    bool previous = false;
+    for (int i = 1; i <= 20 + faultPolls + 60; ++i) {
+      t += .01;
+      const double x = 1 + speed * (t - now);
+      const bool faulty = i > 20 && i <= 20 + faultPolls;
+      if (!faulty || !stall) {
+        front.pose.worldFromImu.position[0] = x;
+        front.pose.hostTime = t + (faulty ? fault : 0);
+      }
+      back.pose.hostTime = t;
+      back.pose.worldFromImu.position[0] = x + .18;
+      const auto p = filter.Present(front, back, t, hidden).pose;
+      if (i == 20 && withB) EXPECT_TRUE(filter.State().confirmed);
+      r.valid.push_back(p.valid);
+      if (!p.valid) {
+        r.error.push_back(0);
+        previous = false;
+        continue;
+      }
+      const double shown = Position(p).x() + std::clamp(t - p.hostTime, 0., .05) * p.velocity[0];
+      r.error.push_back(std::abs(shown - x));
+      if (previous && i > 20) r.maxStep = std::max(r.maxStep, std::abs(shown - lastShown));
+      lastShown = shown;
+      previous = true;
+    }
+    return r;
+  };
+  for (bool hidden : {false, true}) {
+    for (bool stall : {true, false}) {
+      for (double fault : {.1, .3, .95}) {
+        SCOPED_TRACE(testing::Message() << "hidden " << hidden << " stall " << stall << " fault " << fault);
+        const auto fused = run(hidden, stall, fault, true), alone = run(hidden, stall, fault, false);
+        ASSERT_EQ(fused.error.size(), alone.error.size());
+        double worst = 0;
+        for (size_t i = 0; i < fused.error.size(); ++i) {
+          EXPECT_GE(int(fused.valid[i]), int(alone.valid[i])) << i;
+          if (fused.valid[i] && alone.valid[i]) EXPECT_LE(fused.error[i], alone.error[i] + 1e-6) << i;
+          worst = std::max(worst, fused.error[i]);
+        }
+        EXPECT_LE(fused.maxStep, alone.maxStep + 1e-6);
+        // A review measured the stall freeze at 50 / 250 / 900 mm, bounded by
+        // the 1 s timeout at 1 m/s.
+        EXPECT_LE(worst, speed * 1. + 1e-6);
+      }
+    }
+  }
+}
+
+TEST_F(PairTest, CurrentBehaviourCapDuringPrimaryStallReturnsToAFrozenPrimary) {
+  // Documents today's behaviour, does not endorse it (an open issue). B
+  // carries after an A loss and A returns agreeing but never for 60 ms in a
+  // row, so the 3 s cap runs out. If A's reports then stall across the
+  // deadline, the cap still hands ownership to the frozen A, which is off
+  // by its stall at 1 m/s. A fix would change these expectations.
+  Learn();
+  constexpr double speed = 1;
+  for (int stallPolls : {0, 20, 50, 90}) {
+    SCOPED_TRACE(stallPolls);
+    auto filter = group;
+    auto front = a, back = b;
+    front.pose.velocity = back.pose.velocity = {speed, 0, 0};
+    double t = now, lastShown = 0, worst = 0, maxStep = 0;
+    int caps = 0, capPoll = -1, lastB = -1;
+    const int lossStart = 20, returnStart = 30, stallStart = returnStart + 280, end = stallStart + stallPolls + 150;
+    for (int i = 1; i <= end; ++i) {
+      t += .01;
+      const double x = 1 + speed * (t - now);
+      const bool stalled = i >= stallStart && i < stallStart + stallPolls;
+      front.pose.valid = !(i >= lossStart && i < returnStart);
+      if (!stalled) {
+        front.pose.hostTime = t;
+        front.pose.worldFromImu.position[0] = x;
+        front.pose.lightAge = i >= returnStart && i % 4 == 0 ? .040 : .005;
+      }
+      back.pose.hostTime = t;
+      back.pose.worldFromImu.position[0] = x + .18;
+      const auto p = filter.Present(front, back, t, true).pose;
+      if (filter.State().returnTimedOut) {
+        ++caps;
+        capPoll = i - returnStart;
+      }
+      if (filter.State().secondary) lastB = i - returnStart;
+      ASSERT_TRUE(p.valid) << i;
+      const double shown = Position(p).x() + std::clamp(t - p.hostTime, 0., .05) * p.velocity[0];
+      if (i > returnStart) {
+        worst = std::max(worst, std::abs(shown - x));
+        maxStep = std::max(maxStep, std::abs(shown - lastShown));
+      }
+      lastShown = shown;
+    }
+    EXPECT_EQ(caps, 1);
+    EXPECT_EQ(capPoll, 300);
+    EXPECT_EQ(lastB, 299);
+    // The 200 ms stall ends before the cap; 500 and 900 ms span it.
+    EXPECT_NEAR(worst, stallPolls >= 50 ? .01 * stallPolls * speed : 0., .011);
+    EXPECT_LE(maxStep, .025 + 1e-6);
+  }
+}
+
+TEST_F(PairTest, CurrentBehaviourDateOffOneSecondWithoutQualifiedBPublishesValidPrimary) {
+  // Documents today's behaviour: a valid A dated at least 1 s
+  // from the poll is an outage for failover, but without a qualified B the
+  // group publishes that valid, stopped A rather than loss.
+  for (bool learned : {false, true}) {
+    if (learned) Learn();
+    for (bool hidden : {false, true}) {
+      for (double off : {-1.2, 1.2}) {
+        SCOPED_TRACE(testing::Message() << "learned " << learned << " hidden " << hidden << " off " << off);
+        auto filter = group;
+        auto front = a, back = b;
+        back.pose.valid = false;
+        front.pose.hostTime = now + .01 - off;
+        const auto p = filter.Present(front, back, now + .01, hidden).pose;
+        EXPECT_TRUE(p.valid);
+        EXPECT_EQ(p.state, TrackingState::Tracking);
+        EXPECT_EQ(filter.State().primary, 1);
+        EXPECT_EQ(filter.State().secondary, 0);
+        EXPECT_EQ(Position(p), Position(front.pose));
+      }
+    }
   }
 }
 }  // namespace
