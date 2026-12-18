@@ -52,6 +52,9 @@ class TrackerGroup {
   void CheckSecondary(const DeviceUpdate& secondary, double now);
   bool Stopped() const { return stopped_; }
   const Status& State() const { return state_; }
+  // No estimate is kept, so the next learn needs both members to turn
+  // together. A relearn or changed geometry keeps the estimate.
+  bool NeedsFirstLearn() const { return !state_.learned && !reconfirming_; }
 
  private:
   Status state_;

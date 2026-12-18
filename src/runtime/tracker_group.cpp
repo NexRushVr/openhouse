@@ -176,8 +176,7 @@ void TrackerGroup::Observe(const Pose& relative, const Pose& a, const Pose& b, d
   // relative pose. Never accept an impossible separation. Without an
   // earlier estimate, also require both members to turn together.
   if (Vector(candidate_.position).norm() > kMaxSeparation) return;
-  const bool first = !state_.learned && !reconfirming_;
-  if (first && std::min(turnA_, turnB_) < kFirstLearnDegrees) return;
+  if (NeedsFirstLearn() && std::min(turnA_, turnB_) < kFirstLearnDegrees) return;
   secondaryFromPrimary_ = candidate_;
   state_.shifted = state_.learned || reconfirming_;
   reconfirming_ = false;

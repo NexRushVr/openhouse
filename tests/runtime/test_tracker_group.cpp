@@ -820,6 +820,39 @@ TEST_F(PairTest, LearnNeedsAPlausibleSeparationAndFirstCommonRotation) {
   }
 }
 
+TEST_F(PairTest, OnlyAPairWithoutAnEstimateNeedsTheFirstLearnTurn) {
+  // The overlay asks for a turn exactly while the turn gate applies.
+  EXPECT_TRUE(group.NeedsFirstLearn());
+  Tick(100);
+  EXPECT_FALSE(group.State().learned);
+  EXPECT_TRUE(group.NeedsFirstLearn());
+  // Re-learn before the first learn still needs the turn.
+  group.Relearn();
+  Tick(100);
+  EXPECT_FALSE(group.State().learned);
+  EXPECT_TRUE(group.NeedsFirstLearn());
+  Learn();
+  EXPECT_FALSE(group.NeedsFirstLearn());
+  // A relearn keeps the estimate and completes while still.
+  group.Relearn();
+  EXPECT_FALSE(group.NeedsFirstLearn());
+  b.pose.worldFromImu.position[0] = 1.2;
+  Tick(100);
+  EXPECT_FALSE(group.State().relearning);
+  EXPECT_NEAR(group.State().offset, .2, 1e-9);
+  EXPECT_FALSE(group.NeedsFirstLearn());
+  // Changed geometry revokes the offset but keeps the estimate.
+  group.InvalidateCalibration();
+  EXPECT_FALSE(group.State().learned);
+  EXPECT_FALSE(group.NeedsFirstLearn());
+  Tick(100);
+  EXPECT_TRUE(group.State().learned);
+  EXPECT_FALSE(group.NeedsFirstLearn());
+  // A new filter (enable toggle, serial edit, role change, Shadow failure).
+  group = {};
+  EXPECT_TRUE(group.NeedsFirstLearn());
+}
+
 TEST_F(PairTest, Chest51309KeepsPlausibleCoastingSecondaryAcrossFiftyMs) {
   Learn();
   // Replay the chest carrier history and report ages in a translated frame.
@@ -2637,6 +2670,8 @@ TEST_F(GroupSettings, LearnedGeometryUsesBothMembersCoverageAndSurvivesRigidChan
       groups.Publish(frame, t, {}, false);
       const auto& state = groups.FusedFilter(kPrimary)->State();
       if (i == 399) ASSERT_TRUE(state.learned);
+      // Kept or revoked, the estimate remains, so no turn is asked for.
+      if (i >= 399) EXPECT_FALSE(groups.Status()[0]["learnTurn"].get<bool>());
       if (i == 400) {
         const bool keep = change == Rigid || change == Unused;
         EXPECT_EQ(state.learned, keep);
@@ -2986,6 +3021,87 @@ TEST_F(GroupSettings, LiveTogglePreservesSourcesAndSettings) {
   EXPECT_TRUE(raw[1].connected && raw[1].pose.valid);
   EXPECT_TRUE(settings["mixedLight"].get<bool>());
   EXPECT_FALSE(groups.Edit(settings, {{"previous", Row()}, {"group", nullptr}}, &error));
+}
+
+TEST_F(GroupSettings, LearnTurnHintShowsOnlyWhileTheFirstLearnWaits) {
+  // The overlay hint follows the first-learn turn gate in both modes.
+  constexpr auto kOther = "example-hip-other";
+  uint64_t resets = 0;
+  for (const char* mode : {"shadow", "fused"}) {
+    SCOPED_TRACE(mode);
+    groups.Clear();
+    auto row = Row();
+    row["mode"] = mode;
+    double t = 1;
+    std::string second = kSecond;
+    auto status = [&] { return groups.Status().at(0); };
+    auto hint = [&] { return status().at("learnTurn").get<bool>(); };
+    auto tick = [&](int n, bool turn = false, double x = 1.18) {
+      for (int i = 1; i <= n; ++i) {
+        t += .01;
+        std::vector<DeviceUpdate> frame{Tracker(kPrimary, 1), Tracker(second, x)};
+        frame[0].pose.hostTime = frame[1].pose.hostTime = t;
+        if (turn) TurnTogether(frame, i, n);
+        groups.Publish(frame, t);
+      }
+    };
+    groups.Configure({{"trackerGroups", {row}}});
+    EXPECT_FALSE(hint());  // the primary has not tracked yet
+    tick(1);
+    EXPECT_TRUE(hint());
+    tick(100);
+    EXPECT_FALSE(status()["learned"].get<bool>());
+    EXPECT_TRUE(hint());
+    tick(70, true);
+    ASSERT_TRUE(status()["learned"].get<bool>());
+    EXPECT_FALSE(hint());
+    // A relearn keeps the estimate and needs no turn.
+    ASSERT_TRUE(groups.Relearn(kPrimary));
+    EXPECT_FALSE(hint());
+    tick(100, false, 1.2);
+    EXPECT_FALSE(status()["relearning"].get<bool>());
+    EXPECT_NEAR(status()["offset"].get<double>(), .2, 1e-9);
+    EXPECT_FALSE(hint());
+    // A geometry change revokes the offset but keeps the estimate.
+    groups.UpdateRoom({}, Eigen::Isometry3d::Identity(), t, ++resets);
+    tick(1, false, 1.2);
+    EXPECT_TRUE(status()["stationsReady"].get<bool>());
+    EXPECT_FALSE(status()["learned"].get<bool>());
+    EXPECT_FALSE(hint());
+    tick(100, false, 1.2);
+    EXPECT_TRUE(status()["learned"].get<bool>());
+    EXPECT_FALSE(hint());
+    // An enable toggle starts a new pair, which needs a turn again.
+    auto off = row;
+    off["enabled"] = false;
+    groups.Configure({{"trackerGroups", {off}}});
+    tick(1);
+    EXPECT_FALSE(hint());
+    groups.Configure({{"trackerGroups", {row}}});
+    tick(1);
+    EXPECT_FALSE(status()["learned"].get<bool>());
+    EXPECT_TRUE(hint());
+    tick(70, true);
+    ASSERT_TRUE(status()["learned"].get<bool>());
+    EXPECT_FALSE(hint());
+    // So does a serial edit.
+    auto edited = Row(kPrimary, kOther);
+    edited["mode"] = mode;
+    second = kOther;
+    groups.Configure({{"trackerGroups", {edited}}});
+    tick(1);
+    EXPECT_FALSE(status()["learned"].get<bool>());
+    EXPECT_TRUE(hint());
+    tick(70, true);
+    ASSERT_TRUE(status()["learned"].get<bool>());
+    EXPECT_FALSE(hint());
+    // A mode switch keeps the learned pair.
+    edited["mode"] = std::string(mode) == "fused" ? "shadow" : "fused";
+    groups.Configure({{"trackerGroups", {edited}}});
+    tick(1);
+    EXPECT_TRUE(status()["learned"].get<bool>());
+    EXPECT_FALSE(hint());
+  }
 }
 
 TEST_F(GroupSettings, ReturnPublishesBetweenPhysicalReports) {

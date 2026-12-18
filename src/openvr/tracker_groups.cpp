@@ -502,7 +502,9 @@ Json TrackerGroups::Status() const {
                     {"learned", s.learned}, {"confirmed", s.confirmed}, {"relearning", s.relearning}, {"offset", s.offset},
                     {"primary", live ? s.primary : 0}, {"secondary", live ? s.secondary : 0},
                     {"carrier", live ? s.Carrier() : "lost"}, {"conflict", live && s.conflict},
-                    {"distance", live ? s.distance : -1}, {"degrees", live ? s.degrees : -1}});
+                    {"distance", live ? s.distance : -1}, {"degrees", live ? s.degrees : -1},
+                    // The overlay asks for a turn while the first learn waits for one.
+                    {"learnTurn", live && p.ready && p.filter.NeedsFirstLearn()}});
   }
   return rows;
 }
