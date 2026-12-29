@@ -186,7 +186,8 @@ supplies the motion while any remaining position and rotation error is
 corrected gradually. Both trackers can drift together.
 
 A failed settings reload retains the last good pairs and their offsets.
-A valid object with no group key (or an empty list) turns grouping off.
+A valid object with no group key (or an empty list), or no file at all,
+turns grouping off.
 With an unreadable file at first startup there is no previous configuration.
 Check the file before relying on grouping. SteamVR cannot remove a device
 registered earlier in the session, even if it later shows disconnected.

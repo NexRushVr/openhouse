@@ -70,21 +70,6 @@ void TrackerGroups::Clear() {
   readError_.clear();
 }
 
-Json TrackerGroups::Reload(std::istream& input) {
-  Json settings;
-  if (input) settings = Json::parse(input, nullptr, false);
-  if (input.bad() || !settings.is_object()) {
-    if (readError_.empty()) {
-      readError_ = HasGroups() ? "Cannot read settings.json. Keeping the last tracker groups."
-                               : "Cannot read settings.json. No saved tracker groups available.";
-      log_(LogLevel::Warn, readError_);
-    }
-    return nullptr;
-  }
-  Configure(settings);
-  return settings;
-}
-
 std::vector<std::string> TrackerGroups::Warnings() const {
   auto result = warnings_;
   if (!readError_.empty()) result.push_back(readError_);

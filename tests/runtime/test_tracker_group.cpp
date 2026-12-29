@@ -1,4 +1,5 @@
 #include "openvr/lost_hold.hpp"
+#include "openvr/settings_cache.hpp"
 #include "openvr/tracker_groups.hpp"
 #include "tracker_group_cases.hpp"
 #include "runtime/update_connection.hpp"
@@ -11,9 +12,12 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <random>
-#include <stdexcept>
 #include <sstream>
+#include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace lh;
@@ -2904,8 +2908,7 @@ TEST_F(GroupSettings, ShadowByDefaultAndOnlyExactModesAccepted) {
   Json legacy = Row();
   legacy.erase("mode");
   Json settings = {{"trackerGroups", {legacy}}};
-  std::istringstream input(settings.dump());
-  ASSERT_EQ(groups.Reload(input), settings);
+  groups.Configure(settings);
   ASSERT_EQ(groups.Status()[0]["mode"], "shadow");
   EXPECT_TRUE(groups.Hidden(info));
   EXPECT_FALSE(groups.Fused(kPrimary));
@@ -3165,9 +3168,33 @@ TEST_F(GroupSettings, PeerClockCannotRepublishFreshPrimaryOrChest) {
   EXPECT_NEAR(status[1]["offset"].get<double>(), .12, 1e-8);
 }
 
-TEST_F(GroupSettings, ReloadKeepsLearnedPairAcrossPartialWriteAndReadFailure) {
-  std::istringstream good(Json({{"trackerGroups", {Row()}}}).dump());
-  ASSERT_TRUE(groups.Reload(good).is_object());
+// The driver takes settings.json from the cache: its last good contents stay while the file can't be read.
+TEST_F(GroupSettings, CachedSettingsKeepLearnedPairAcrossPartialWriteAndReadFailure) {
+  std::mutex m;
+  std::string text;
+  int reads = 0;
+  openvr::SettingsCache cache([&](const std::string&) -> std::optional<Json> {
+    std::lock_guard lock(m);
+    ++reads;
+    Json j = Json::parse(text, nullptr, false);
+    if (!j.is_object()) return std::nullopt;
+    return j;
+  }, std::chrono::milliseconds(1));
+  const auto file = [&](std::string contents) {
+    int until;
+    {
+      std::lock_guard lock(m);
+      text = std::move(contents);
+      until = reads + 2;   // the second read starts once the first one's contents are in
+    }
+    cache.Get("settings.json");
+    for (bool seen = false; !seen; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+      std::lock_guard lock(m);
+      seen = reads >= until;
+    }
+    groups.Configure(cache.Get("settings.json"));
+  };
+  file(Json({{"trackerGroups", {Row()}}}).dump());
   for (int i = 0; i < 70; ++i) {
     auto frame = std::vector<DeviceUpdate>{Tracker(kPrimary, 1), Tracker(kSecond, 1.18)};
     frame[0].pose.hostTime = frame[1].pose.hostTime = 1 + .01 * i;
@@ -3175,23 +3202,18 @@ TEST_F(GroupSettings, ReloadKeepsLearnedPairAcrossPartialWriteAndReadFailure) {
     groups.Publish(frame, 1 + .01 * i);
   }
   ASSERT_TRUE(groups.Hidden(info));
-  for (const char* text : {"", "{", "{\"trackerGroups\":[", "null", "[]", "{}junk"}) {
-    std::istringstream broken(text);
-    EXPECT_TRUE(groups.Reload(broken).is_null());
+  for (const char* broken : {"", "{", "{\"trackerGroups\":[", "null", "[]", "{}junk"}) {
+    file(broken);
     EXPECT_TRUE(groups.Hidden(info));
     EXPECT_TRUE(groups.Status()[0]["learned"].get<bool>());
   }
-  std::istringstream failed("{}");
-  failed.setstate(std::ios::badbit);
-  EXPECT_TRUE(groups.Reload(failed).is_null());
+  EXPECT_EQ(warnings, 0);
+  file("{\"trackerGroups\":null}");
   EXPECT_TRUE(groups.Hidden(info));
+  EXPECT_TRUE(groups.Status()[0]["learned"].get<bool>());
   EXPECT_EQ(warnings, 1);
   EXPECT_FALSE(groups.Warnings().empty());
-  std::istringstream badType("{\"trackerGroups\":null}");
-  groups.Reload(badType);
-  EXPECT_TRUE(groups.Hidden(info));
-  std::istringstream clear("{}");
-  groups.Reload(clear);
+  file("{}");
   EXPECT_FALSE(groups.Hidden(info));
   EXPECT_TRUE(groups.Warnings().empty());
 }
@@ -3692,8 +3714,7 @@ TEST_F(HipAndChest, ChestConflictLossAndInvalidSettingsLeaveHipRunning) {
   EXPECT_FALSE(Hidden(kBack));
   EXPECT_TRUE(groups.Status()[1]["wrongRole"].get<bool>());
   chest["serials"] = {kFront};
-  std::istringstream invalid(Json({{"trackerGroups", {chest, hip}}}).dump());
-  groups.Reload(invalid);
+  groups.Configure({{"trackerGroups", {chest, hip}}});
   ASSERT_EQ(groups.Warnings().size(), 1u);
   ASSERT_EQ(groups.Status().size(), 1u);
   sources[0].connected = false;

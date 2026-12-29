@@ -217,7 +217,8 @@ in those rows. Outside this measured envelope does not imply safe.
 
 ### Record Session diagnostics
 
-The driver writes group rows synchronously with the other host records.
+Group rows are queued with the other host records and written on the
+driver's writer thread. Rows are dropped once 64 MB wait for the disk.
 The startup capture samples each pair at most every 10 ms. Record Session
 requests detailed rows on every poll while groups are configured.
 Each poll row has the batch revision. The first poll and each revision

@@ -4,7 +4,6 @@
 #include "room_publisher.hpp"
 #include <nlohmann/json.hpp>
 #include <functional>
-#include <istream>
 
 namespace lh::openvr {
 
@@ -14,8 +13,6 @@ class TrackerGroups {
   using Message = std::function<void(LogLevel, const std::string&)>;
   explicit TrackerGroups(Message log) : log_(std::move(log)) {}
   void Clear();
-  // Null means the caller must leave the current tuning alone.
-  nlohmann::json Reload(std::istream& input);
   bool HasGroups() const { return !config_.empty(); }
   std::vector<std::string> Warnings() const;
   static bool Eligible(const DeviceState& device);
